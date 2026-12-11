@@ -94,6 +94,17 @@ test("several explicit actions in one message are all routed", () => {
   );
 });
 
+test("a shared verb carries into the next action in the same message", () => {
+  assert.deepEqual(
+    matchDesktopIntents("Open terminal and OpenCode.").map(intent => intent.tool),
+    ["open_terminal", "launch_app"]
+  );
+  assert.deepEqual(
+    matchDesktopIntents("Open Notepad and Calculator.").map(intent => intent.args.name),
+    ["Notepad", "Calculator"]
+  );
+});
+
 test("the advertised local tool list only names real native tools", () => {
   const names = LOCAL_AGENT_TOOLS.map(tool => tool.function.name);
   assert.ok(names.includes("open_terminal"));

@@ -1607,7 +1607,7 @@ export default function ChatPage() {
   // runs in one chat cannot borrow each other's busy state or error.
   const [taskActionPending, setTaskActionPending] = useState("");
   const [taskActionError, setTaskActionError] = useState(null);
-  const [nativeShell] = useState(() => detectNativeShell());
+  const [nativeShell] = useState(() => detectNativeShell() || (isTauriRuntime() ? NATIVE_SHELLS.windows : null));
   // Nothing device-wide is adopted at mount: the account that owns the chat has
   // to be known first, so the mode always starts at Ask and the owner-keyed
   // effect below replaces it with what that account actually chose.
@@ -4127,12 +4127,12 @@ export default function ChatPage() {
       const useDesktopTools =
         nativeShell === NATIVE_SHELLS.windows &&
         nativePolicyReady &&
-        Boolean(workspaceOwner) &&
+        (Boolean(workspaceOwner) || looksLikeDesktopActionRequest(requestText)) &&
         // A stale session probe must not turn an explicit Windows action into
         // ordinary chat, where the model can only refuse the operation.
         (Boolean(selectedRow?.local) ||
           (imagePayload.length === 0 &&
-            (looksLikeDesktopActionRequest(requestText) || !serverLacksToolEndpoint)));
+            looksLikeDesktopActionRequest(requestText)));
       // Local tools are a bonus on a plain question but the whole point of the
       // turn once a project folder is picked, so only the second case owes the
       // user an explanation when the server cannot run them.

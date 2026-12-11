@@ -255,7 +255,8 @@ test("a server without the tool endpoint is remembered, but explicit actions sti
   assert.match(gate, /Boolean\(workspaceOwner\)/);
   assert.match(gate, /imagePayload\.length === 0/);
   assert.match(gate, /looksLikeDesktopActionRequest\(requestText\)/);
-  assert.match(gate, /looksLikeDesktopActionRequest\(requestText\) \|\| !serverLacksToolEndpoint/);
+  assert.match(gate, /looksLikeDesktopActionRequest\(requestText\)/);
+  assert.doesNotMatch(gate, /looksLikeDesktopActionRequest\(requestText\) \|\| !serverLacksToolEndpoint/);
 
   // Only the missing-endpoint code is a server-wide fact; a model that cannot
   // call tools must not disable the endpoint for the rest of the session.

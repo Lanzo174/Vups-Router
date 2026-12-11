@@ -2120,22 +2120,6 @@ button.vr-nav-item {
   justify-content: center;
 }
 
-.vr-welcome::before {
-  position: absolute;
-  z-index: -1;
-  top: 50%;
-  left: 50%;
-  width: min(72vw, 760px);
-  height: min(34vw, 360px);
-  border-radius: 50%;
-  background: radial-gradient(circle, var(--accent-soft), transparent 68%);
-  content: "";
-  opacity: 0.7;
-  pointer-events: none;
-  transform: translate(-50%, -50%);
-  filter: blur(18px);
-}
-
 .vr-welcome-brand {
   margin: 0 0 14px;
   color: var(--blocks-muted);

@@ -345,10 +345,9 @@ test("the 3D palettes state the same accent hexes as the CSS tokens", () => {
 });
 
 test("the welcome uses restrained gradients while the rest of Blocks stays solid", () => {
-  assert.match(blocksCss, /\.vr-welcome::before[\s\S]*radial-gradient/);
+  assert.doesNotMatch(blocksCss, /\.vr-welcome::before/);
   assert.match(blocksCss, /\.vr-welcome-model[\s\S]*linear-gradient/);
   assert.match(blocksCss, /\.vr-welcome-free[\s\S]*linear-gradient/);
-  assert.match(blocksCss, /\.vr-welcome::before[\s\S]*blur\(18px\)/);
   assert.doesNotMatch(sidebarCss, /linear-gradient|radial-gradient|blur\(/);
   /* Glass is banned outright, so the rule is "no blur anywhere", not "blur is
      switched off on this one selector" — a stray backdrop-filter in any other

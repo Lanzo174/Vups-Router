@@ -284,11 +284,11 @@ function normalizeAppTarget(value) {
     .replace(/\s+(?:app|application)$/i, "")
     .trim();
   if (!target || target.length > 60) return "";
-  if (NON_APP_TARGETS.test(target) || NON_APP_PHRASES.test(target)) return "";
-  if (/^(?:it|this|that|them)$/i.test(target)) return "";
   for (const [pattern, name] of APP_ALIASES) {
     if (pattern.test(target)) return name;
   }
+  if (NON_APP_TARGETS.test(target) || NON_APP_PHRASES.test(target)) return "";
+  if (/^(?:it|this|that|them)$/i.test(target)) return "";
   return target;
 }
 
@@ -379,10 +379,27 @@ function matchOneAction(rawClause, { workspaceRoot = "" } = {}) {
 }
 
 function splitClauses(text) {
-  return String(text || "")
-    .split(/(?:\r?\n|;|\.(?:\s+|$)|\s+(?:and\s+then|then)\s+|\s+and\s+(?=(?:open|launch|start|run)\b))/i)
+  const raw = String(text || "")
+    .split(/(?:\r?\n|;|\.(?:\s+|$)|\s+(?:and\s+then|then)\s+)/i)
+    .flatMap(part => part.split(/\s+and\s+(?=(?:open|launch|start|run|[A-Z]))/i))
     .map(part => part.trim())
     .filter(Boolean);
+  // "Open X and Y" shares the verb: the second clause inherits "Open" when it
+  // has no verb of its own, so "Open terminal and OpenCode" becomes two actions.
+  const verb = /^(open|launch|start|run)\b/i;
+  const out = [];
+  let lastVerb = "";
+  for (const part of raw) {
+    if (verb.test(part)) {
+      lastVerb = part.match(verb)[0];
+      out.push(part);
+    } else if (lastVerb && part) {
+      out.push(lastVerb + " " + part);
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
 }
 
 /**

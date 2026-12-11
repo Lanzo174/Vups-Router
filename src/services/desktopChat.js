@@ -620,6 +620,11 @@ export function localFilesystemSummary(steps = []) {
       lines.push(`**${step.label}** — opened ${quoted(data.url) || "the link"} in ${data.opener || "the default browser"}`);
       continue;
     }
+    if (step.tool === "open_terminal") {
+      const program = data?.program || data?.name || "";
+      lines.push(`**${step.label}** — opened ${program ? `a terminal for ${program}` : "a terminal window"}.`);
+      continue;
+    }
     if (step.tool === "launch_app" || (step.tool === "open_with_app" && data.name)) {
       const pid = data.pid ?? data.processId ?? "?";
       lines.push(
