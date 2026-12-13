@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod composer_files;
+mod computer_use;
 mod desktop_exec;
 mod desktop_server;
 mod desktop_tools;
@@ -34,12 +35,26 @@ fn main() {
                 .parse()
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("VupsRouter")
-                .inner_size(1280.0, 820.0)
-                .min_inner_size(960.0, 640.0)
-                .resizable(true)
-                .build()?;
+            let mut window_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                    .title("VupsRouter")
+                    .inner_size(1280.0, 820.0)
+                    .min_inner_size(960.0, 640.0)
+                    .resizable(true);
+            // Genuine per-profile storage partitioning: an explicit data
+            // directory keeps cookies, local storage and IndexedDB of one
+            // instance from ever being inherited by another. Without it the
+            // shell falls back to the shared default WebView2 profile, so a
+            // second instance on the same origin resurrects the first
+            // instance's signed-in account.
+            if let Ok(profile_dir) = std::env::var("VUPS_PROFILE_DIR") {
+                let profile_dir = profile_dir.trim();
+                if !profile_dir.is_empty() {
+                    window_builder =
+                        window_builder.data_directory(std::path::PathBuf::from(profile_dir));
+                }
+            }
+            window_builder.build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -97,6 +112,7 @@ fn main() {
             desktop_tools::desktop_tool_grants_list,
             desktop_tools::desktop_tool_grant_revoke,
             desktop_tools::desktop_tool_grants_clear,
+            desktop_tools::desktop_tool_grant_task,
             desktop_tools::desktop_tool_approvals_cancel,
             desktop_tools::desktop_tool_cancel_operation,
             composer_files::composer_pick_folder,

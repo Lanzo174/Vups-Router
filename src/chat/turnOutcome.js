@@ -19,7 +19,8 @@ export function settleTurnFromError(messages, id, {
   messageId = null,
   artifact = null,
   recoverArtifact = null,
-  preferArtifact = false
+  preferArtifact = false,
+  toolSteps = null
 } = {}) {
   const text = preferArtifact ? "" : typeof content === "string" ? content : "";
   const presentation = presentChatError(error, { modelLabel });
@@ -61,7 +62,8 @@ export function settleTurnFromError(messages, id, {
       error: presentation,
       content: text,
       messageId: resolvedMessageId,
-      artifact: savedArtifact
+      artifact: savedArtifact,
+      toolSteps: toolSteps || error?.toolSteps || null
     })
   };
 }

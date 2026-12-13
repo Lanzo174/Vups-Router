@@ -62,7 +62,7 @@ import {
   wantsInlineCode
 } from "./chat/artifacts.js";
 import { copyText } from "./chat/clipboard.js";
-import { applyProgressRows } from "./chat/activity.js";
+import { ACTIVITY_STATUS, applyProgressRows, settleActivity } from "./chat/activity.js";
 import { trackApprovalTransition } from "./chat/approvalEvents.js";
 import { downloadBlob } from "./chat/downloads.js";
 import { collapseMessageText } from "./chat/messageText.js";
@@ -118,6 +118,7 @@ import {
   cancelDesktopToolApprovals,
   cancelDesktopToolOperation,
   executeDesktopTool,
+  isWorkspaceMutatingTool,
   onDesktopToolApproval,
   respondDesktopToolApproval,
   setDesktopToolPolicy
@@ -162,6 +163,7 @@ import {
   localAiSupported
 } from "./localai/localRuntime.js";
 import { desktopRequestOpensTerminal, looksLikeDesktopActionRequest, runLocalAgent } from "./localai/localAgent.js";
+import { isGreetingOnlyRequest, requestAllowsTools } from "./localai/intentGate.js";
 import { comboPlan, useLocalComboConfig } from "./localai/localCombo.js";
 import { runLocalCombo } from "./localai/localComboRun.js";
 import { buildRoutingPlan, planSummary, stageRoleLabel } from "./localai/localRouter.js";
@@ -203,10 +205,12 @@ import {
   stopLocalRun,
   subscribeLocalRuns
 } from "./localai/localRunStore.js";
-import { isStaleAnswerError, taskRunIsLive } from "./tasks/taskRunView.js";
+import { isStaleAnswerError, taskActionsFor, taskClarificationFor, taskRunIsLive } from "./tasks/taskRunView.js";
+import HitlQuestionBox from "./components/HitlQuestionBox.jsx";
 import { taskErrorLine } from "./tasks/taskProgress.js";
 import { isOpenTaskState, isTerminalTaskState } from "./services/taskApi.js";
 import { useTaskTracker } from "./tasks/TaskTrackerContext.jsx";
+import { useTaskToolExecutor } from "./tasks/useTaskToolExecutor.js";
 import {
   buildCatalog,
   chatReference,
@@ -222,13 +226,16 @@ import {
   appendConversationMessage,
   createConversation,
   fetchConversationArtifacts,
+  fetchServerHealth,
   generateImage,
   getApiErrorMessage,
   getConversation,
   isConversationCreateUnavailable,
+  listPlugins,
   removeProvider,
   saveMessageFeedback,
 } from "./services/api.js";
+import { readSkills } from "./desktop/skillsBridge.js";
 import {
   cachedFetchFreeModels,
   cachedFetchOmniRouteStatus,
@@ -258,7 +265,6 @@ const EFFORT_TEMPERATURE = { Precise: 0.3, Balanced: 0.7, Creative: 1.0 };
 // on the client than the backend that accepts it.
 const MAX_USER_MESSAGE_CHARS = 2_000_000;
 const USER_MESSAGE_LIMIT_WARNING = `That message and its attached text are too long. Keep the total under ${MAX_USER_MESSAGE_CHARS.toLocaleString("en-US")} characters.`;
-const COMPOSER_COMMANDS = slashMenuItems();
 // The composer sends ordinary turns, so every turn names the server's default
 // mode; Motion Design remains a real mode on the backend for any caller that asks.
 const DEFAULT_CHAT_MODE = "general";
@@ -459,7 +465,17 @@ function storedActivity(message) {
   const rows = applyProgressRows([], message.progress, {
     runId: `stored:${message.messageId || ""}`
   });
-  return rows.length > 0 ? rows : null;
+  if (rows.length === 0) return null;
+  // The snapshot was taken while the turn was still working, so its rows say
+  // "running" forever on reload. A saved turn already knows how it ended:
+  // settle those rows the same way the live turn settled them.
+  const settledStatus =
+    message.status === "failed"
+      ? ACTIVITY_STATUS.FAILED
+      : message.status === "cancelled" || message.status === "interrupted"
+        ? ACTIVITY_STATUS.CANCELLED
+        : ACTIVITY_STATUS.COMPLETED;
+  return settleActivity(rows, settledStatus);
 }
 
 function toLocalMessage(stored, artifactMap = null) {
@@ -468,7 +484,7 @@ function toLocalMessage(stored, artifactMap = null) {
   // the error card, so the turn reloads as retryable instead of reading as a
   // reply the model would then be asked to imitate.
   const message = savedFailure ? { ...stored, content: "" } : stored;
-  const images = Array.isArray(message.attachments)
+  const attachmentImages = Array.isArray(message.attachments)
     ? message.attachments.map((attachment) => ({
         id: generateAttachmentId(),
         name: attachment.name || "image",
@@ -476,6 +492,26 @@ function toLocalMessage(stored, artifactMap = null) {
         bytes: attachment.bytes,
       }))
     : [];
+  // Screenshots persisted on the assistant turn itself (message.images with
+  // a dataUrl) must survive reload exactly like user attachments do.
+  const storedImages = Array.isArray(message.images)
+    ? message.images
+        .filter((image) => typeof image?.dataUrl === "string" && image.dataUrl.startsWith("data:image/"))
+        .map((image) => ({
+          id: generateAttachmentId(),
+          name: image.name || "image",
+          mimeType: image.mimeType,
+          dataUrl: image.dataUrl,
+          width: image.width || 0,
+          height: image.height || 0,
+          path: image.path || "",
+          sha256: image.sha256 || "",
+          imageUrl: image.imageUrl || "",
+          pageUrl: image.pageUrl || "",
+          provider: image.provider || "",
+        }))
+    : [];
+  const images = [...storedImages, ...attachmentImages];
   const storedArtifact = artifactMap?.get(message.messageId) || null;
   const savedInterrupted = message.role === "assistant" && message.status === "interrupted";
   const artifact = savedFailure
@@ -908,6 +944,66 @@ function Message({
   const [feedbackPending, setFeedbackPending] = useState(false);
   const [copied, setCopied] = useState(false);
   const [actionStatus, setActionStatus] = useState("");
+  // Lightbox for this message's gallery only: navigation never crosses
+  // into another message's images.
+  const galleryImages = Array.isArray(message.images) ? message.images : [];
+  const [lightboxIndex, setLightboxIndex] = useState(null);
+  const [lightboxZoom, setLightboxZoom] = useState(1);
+  const [lightboxPan, setLightboxPan] = useState({ x: 0, y: 0 });
+  const [lightboxSrc, setLightboxSrc] = useState("");
+  const [lightboxLoaded, setLightboxLoaded] = useState(false);
+  const lightboxImgRef = useRef(null);
+  const panDragRef = useRef(null);
+  const openLightbox = index => {
+    const image = galleryImages[index];
+    if (!image) return;
+    setLightboxIndex(index);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+    setLightboxLoaded(false);
+    setLightboxSrc(image.imageUrl || image.dataUrl || image.previewUrl || "");
+  };
+  const stepLightbox = delta => {
+    if (lightboxIndex == null || galleryImages.length === 0) return;
+    const next = (lightboxIndex + delta + galleryImages.length) % galleryImages.length;
+    const image = galleryImages[next];
+    setLightboxIndex(next);
+    setLightboxSrc(image?.imageUrl || image?.dataUrl || image?.previewUrl || "");
+    setLightboxLoaded(false);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
+  };
+  useEffect(() => {
+    if (lightboxIndex == null) return undefined;
+    const onKey = event => {
+      if (event.key === "Escape") setLightboxIndex(null);
+      else if (event.key === "ArrowRight") stepLightbox(1);
+      else if (event.key === "ArrowLeft") stepLightbox(-1);
+      else if (event.key === "+" || event.key === "=") setLightboxZoom(z => Math.min(4, z * 1.25));
+      else if (event.key === "-") setLightboxZoom(z => Math.max(1, z / 1.25));
+    };
+    window.addEventListener("keydown", onKey);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [lightboxIndex]);
+  useEffect(() => {
+    const el = lightboxImgRef.current;
+    if (!el || lightboxIndex == null) return undefined;
+    const onWheel = event => {
+      event.preventDefault();
+      const next = event.deltaY < 0
+        ? Math.min(4, lightboxZoom * 1.2)
+        : Math.max(1, lightboxZoom / 1.2);
+      setLightboxZoom(next);
+      if (next === 1) setLightboxPan({ x: 0, y: 0 });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [lightboxIndex, lightboxZoom]);
   const actionTimer = useRef(null);
   const copyTimer = useRef(null);
 
@@ -1044,30 +1140,145 @@ function Message({
   return (
     <div className={`vr-msg ${isUser ? "vr-msg--user" : `vr-msg--assistant vr-msg--${status}`}`}>
       <div className="vr-msg-body">
+        {message.images?.length > 0 && (
+          <div className="vr-msg-images">
+            {message.images.map((image, index) => {
+              const src = image.dataUrl || image.previewUrl;
+              const label = image.name || "image";
+              return src ? (
+                <span
+                  key={image.id ?? index}
+                  className="vr-msg-image"
+                  title="Click to enlarge"
+                  onClick={() => openLightbox(index)}
+                >
+                  <img
+                    src={src}
+                    alt={label}
+                    loading="lazy"
+                    onError={event => event.currentTarget.closest(".vr-msg-image")?.classList.add("vr-msg-image--broken")}
+                  />
+                  {image.pageUrl ? (
+                    <a
+                      className="vr-msg-image-source"
+                      href={image.pageUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={event => event.stopPropagation()}
+                    >
+                      {image.provider ? `${image.provider} source` : "Source"}
+                    </a>
+                  ) : null}
+                </span>
+              ) : (
+                <span key={image.id ?? index} className="vr-msg-image vr-msg-image--file" title={label}>
+                  <ImageIcon size={14} aria-hidden="true" />
+                  <span>{label}</span>
+                  <em>{formatBytes(image.bytes || image.size)}</em>
+                </span>
+              );
+            })}
+          </div>
+        )}
+        {lightboxIndex != null && galleryImages[lightboxIndex] ? (
+          <div
+            className="vr-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Image preview"
+            onClick={() => setLightboxIndex(null)}
+          >
+            <div className="vr-lightbox-panel" onClick={event => event.stopPropagation()}>
+              <div className="vr-lightbox-toolbar">
+                <span className="vr-lightbox-counter">
+                  {lightboxIndex + 1} of {galleryImages.length}
+                </span>
+                <span className="vr-lightbox-zoom-actions">
+                  <button type="button" aria-label="Zoom out" onClick={() => setLightboxZoom(z => Math.max(1, z / 1.25))}>−</button>
+                  <button
+                    type="button"
+                    aria-label="Reset zoom"
+                    onClick={() => { setLightboxZoom(1); setLightboxPan({ x: 0, y: 0 }); }}
+                  >
+                    Reset
+                  </button>
+                  <button type="button" aria-label="Zoom in" onClick={() => setLightboxZoom(z => Math.min(4, z * 1.25))}>+</button>
+                </span>
+                <button type="button" className="vr-lightbox-close" aria-label="Close preview" onClick={() => setLightboxIndex(null)}>
+                  ×
+                </button>
+              </div>
+              <div className="vr-lightbox-stage">
+                {galleryImages.length > 1 ? (
+                  <button type="button" className="vr-lightbox-nav vr-lightbox-nav--prev" aria-label="Previous image" onClick={() => stepLightbox(-1)}>‹</button>
+                ) : null}
+                {lightboxSrc ? (
+                  <img
+                    ref={lightboxImgRef}
+                    className="vr-lightbox-img"
+                    src={lightboxSrc}
+                    alt={galleryImages[lightboxIndex].name || "image"}
+                    draggable={false}
+                    style={{
+                      transform: `translate(${lightboxPan.x}px, ${lightboxPan.y}px) scale(${lightboxZoom})`,
+                      cursor: lightboxZoom > 1 ? "grab" : "default"
+                    }}
+                    onLoad={() => setLightboxLoaded(true)}
+                    onError={() => {
+                      const fallback = galleryImages[lightboxIndex].dataUrl || galleryImages[lightboxIndex].previewUrl || "";
+                      if (fallback && fallback !== lightboxSrc) {
+                        setLightboxSrc(fallback);
+                        setLightboxLoaded(false);
+                      } else {
+                        setLightboxLoaded(true);
+                      }
+                    }}
+                    onPointerDown={event => {
+                      if (lightboxZoom <= 1) return;
+                      panDragRef.current = { x: event.clientX, y: event.clientY, panX: lightboxPan.x, panY: lightboxPan.y };
+                      event.currentTarget.setPointerCapture?.(event.pointerId);
+                    }}
+                    onPointerMove={event => {
+                      const drag = panDragRef.current;
+                      if (!drag) return;
+                      setLightboxPan({ x: drag.panX + (event.clientX - drag.x), y: drag.panY + (event.clientY - drag.y) });
+                    }}
+                    onPointerUp={() => { panDragRef.current = null; }}
+                    onPointerCancel={() => { panDragRef.current = null; }}
+                  />
+                ) : null}
+                {!lightboxLoaded && lightboxSrc ? (
+                  <span className="vr-lightbox-loading" role="status">Loading image…</span>
+                ) : null}
+                {galleryImages.length > 1 ? (
+                  <button type="button" className="vr-lightbox-nav vr-lightbox-nav--next" aria-label="Next image" onClick={() => stepLightbox(1)}>›</button>
+                ) : null}
+              </div>
+              <div className="vr-lightbox-caption">
+                <span className="vr-lightbox-title">{galleryImages[lightboxIndex].name || "Image"}</span>
+                {galleryImages[lightboxIndex].provider ? (
+                  <span className="vr-lightbox-provider">{galleryImages[lightboxIndex].provider}</span>
+                ) : null}
+                {galleryImages[lightboxIndex].pageUrl ? (
+                  <a
+                    className="vr-lightbox-source"
+                    href={galleryImages[lightboxIndex].pageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={event => event.stopPropagation()}
+                  >
+                    Open source page
+                  </a>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
         {isUser ? (
           message.handoff ? (
             <ContextHandoffCard message={message} />
           ) : (
             <>
-              {message.images?.length > 0 && (
-                <div className="vr-msg-images">
-                  {message.images.map((image, index) => {
-                    const src = image.dataUrl || image.previewUrl;
-                    const label = image.name || "image";
-                    return src ? (
-                      <span key={image.id ?? index} className="vr-msg-image">
-                        <img src={src} alt={label} loading="lazy" />
-                      </span>
-                    ) : (
-                      <span key={image.id ?? index} className="vr-msg-image vr-msg-image--file" title={label}>
-                        <ImageIcon size={14} aria-hidden="true" />
-                        <span>{label}</span>
-                        <em>{formatBytes(image.bytes || image.size)}</em>
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
               {message.textFiles?.length > 0 && (
                 <div className="vr-msg-files">
                   {message.textFiles.map((file, index) => (
@@ -1561,8 +1772,13 @@ export default function ChatPage() {
   const [shared, setShared] = useState(null);
   const [omniroute, setOmniroute] = useState(null);
   const [selection, setSelection] = useState(null);
+  // True once the user explicitly picks a model this session. Catalogue
+  // refreshes must never replace an explicit pick with a temporary default
+  // row harvested while rows were still loading.
+  const userPickedModelRef = useRef(false);
   const [comboState, setComboState] = useState(COMBO_PENDING_STATE);
   const [catalogReady, setCatalogReady] = useState(false);
+  const [vupsConfigured, setVupsConfigured] = useState(null);
   // Models that run on this device. They are read from the device's own
   // runtime, so a model installed from a terminal is here without the app
   // being restarted.
@@ -1587,6 +1803,129 @@ export default function ChatPage() {
   const [freeCatalog, setFreeCatalog] = useState(null);
   const [freeCatalogSettled, setFreeCatalogSettled] = useState(false);
   const [openModelSignal, setOpenModelSignal] = useState(0);
+  const [retryStatus, setRetryStatus] = useState(null);
+  const retryClearTimerRef = useRef(null);
+  // Mid-run clarification (fast path): the run pauses on this promise and
+  // resumes with the answer in the same turn — no new task is created.
+  const [pendingClarification, setPendingClarification] = useState(null);
+  const [hitlSummary, setHitlSummary] = useState("");
+  const [hitlSubmitting, setHitlSubmitting] = useState(false);
+  const pendingClarificationRef = useRef(null);
+  const askUserInChat = useCallback(({ question, options = [], signal } = {}) => new Promise((resolve, reject) => {
+    const entry = { resolve, reject };
+    pendingClarificationRef.current = entry;
+    setHitlSummary("");
+    setPendingClarification({ question: String(question || ""), options: Array.isArray(options) ? options : [] });
+    const onAbort = () => {
+      if (pendingClarificationRef.current !== entry) return;
+      pendingClarificationRef.current = null;
+      setPendingClarification(null);
+      const error = new Error("The request was cancelled.");
+      error.name = "AbortError";
+      reject(error);
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  }), []);
+  const answerClarification = useCallback((answer) => {
+    const entry = pendingClarificationRef.current;
+    if (!entry) return;
+    pendingClarificationRef.current = null;
+    setPendingClarification(null);
+    entry.resolve(String(answer || "").trim());
+  }, []);
+  // One grouped approval for the whole task (Ask mode): the card names the
+  // categories, apps and workspace; approval registers a native task grant
+  // in the run, denial stops it before any tool executes.
+  const [pendingGrouped, setPendingGrouped] = useState(null);
+  const pendingGroupedRef = useRef(null);
+  const askGroupedApproval = useCallback(({ categories = [], apps = [], paths = [], workspacePath = "", signal } = {}) => new Promise((resolve, reject) => {
+    const entry = { resolve, reject };
+    pendingGroupedRef.current = entry;
+    setPendingGrouped({ categories, apps, paths, workspacePath });
+    const onAbort = () => {
+      if (pendingGroupedRef.current !== entry) return;
+      pendingGroupedRef.current = null;
+      setPendingGrouped(null);
+      const error = new Error("The request was cancelled.");
+      error.name = "AbortError";
+      reject(error);
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  }), []);
+  const answerGrouped = useCallback((approved) => {
+    const entry = pendingGroupedRef.current;
+    if (!entry) return;
+    pendingGroupedRef.current = null;
+    setPendingGrouped(null);
+    entry.resolve(approved === true);
+  }, []);
+  const [installedSkills, setInstalledSkills] = useState([]);
+  const [pluginSources, setPluginSources] = useState([]);
+  const pendingSkillRef = useRef("");
+  useEffect(() => {
+    let cancelled = false;
+    readSkills()
+      .then(status => {
+        if (cancelled) return;
+        const usable = (status?.skills || []).filter(skill => skill?.status === "ready" && skill.enabled !== false);
+        setInstalledSkills(usable);
+      })
+      .catch(() => {});
+    listPlugins()
+      .then(data => {
+        if (cancelled) return;
+        setPluginSources(
+          (data?.plugins || []).map(plugin => ({
+            id: plugin.id,
+            name: plugin.name,
+            description: plugin.description || "",
+            connected: Boolean(plugin.installed || plugin.oauth?.installed)
+          }))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const skillCommands = useMemo(() => slashMenuItems(installedSkills), [installedSkills]);
+  const handleRetryStatus = useCallback(status => {
+    if (!status) {
+      setRetryStatus(null);
+      return;
+    }
+    if (status.phase === "failed") {
+      setRetryStatus({
+        text: status.kind === "network"
+          ? "Network connection failed after 5 attempts. Check your internet connection and try again."
+          : "The AI model could not respond after 5 attempts. Try again or switch models."
+      });
+      return;
+    }
+    if (status.phase === "restored") {
+      if (status.kind === "network") {
+        setRetryStatus({ text: "Connection restored." });
+        if (retryClearTimerRef.current) clearTimeout(retryClearTimerRef.current);
+        retryClearTimerRef.current = setTimeout(() => setRetryStatus(null), 4000);
+      } else {
+        setRetryStatus(null);
+      }
+      return;
+    }
+    setRetryStatus({
+      text: status.kind === "network"
+        ? `Network issue — retrying ${status.attempt}/5...`
+        : `Model response failed — retrying ${status.attempt}/5...`
+    });
+  }, []);
   const [notice, setNotice] = useState("");
   const [deleteModelTarget, setDeleteModelTarget] = useState(null);
   const [composerWarning, setComposerWarning] = useState("");
@@ -1757,6 +2096,70 @@ export default function ChatPage() {
     refresh: refreshTaskRun
   } = useTaskTracker();
 
+  // Durable desktop operations: the worker records a pending operation and
+  // waits; this screen runs it through the same native bridge (and the same
+  // permission prompts) as a fast-path tool call, then posts the result back.
+  // Operations for other chats are surfaced once, never run silently here.
+  const backgroundToolNoticeRef = useRef(new Set());
+  const { activeOperationIdsRef } = useTaskToolExecutor(trackedTasks, {
+    enabled: nativeShell === NATIVE_SHELLS.windows,
+    activeConversationId: activeConvId || "",
+    executeTool: (tool, args, { operationId, taskId } = {}) =>
+      executeDesktopTool(tool, args, { operationId, chatId: currentChatScope(), taskId }),
+    onExecuted: (tool, result) => {
+      if (result?.ok === true && isWorkspaceMutatingTool(tool)) touchWorkspace(chatWorkspace?.id);
+    },
+    onScreenshotCapture: async (data, operation, task) => {
+      const conversationId = task?.conversationId;
+      const messageId = task?.assistantMessageId;
+      if (!data?.dataUrl) return;
+      const images = [{
+        dataUrl: data.dataUrl,
+        mimeType: data.mimeType || "image/jpeg",
+        name: data.screenshotId ? `${data.screenshotId}.jpg` : "screenshot.jpg",
+        width: data.width || 0,
+        height: data.height || 0,
+        path: data.path || "",
+        sha256: data.sha256 || ""
+      }];
+      if (messageId) {
+        setMessages(prev => prev.map(message =>
+          (message.id === messageId || message.messageId === messageId)
+            ? { ...message, images: [...(message.images || []), ...images] }
+            : message
+        ));
+      }
+      if (!conversationId || !messageId) {
+        setNotice("Screenshot was attached but could not be saved to conversation history. It may disappear after refresh.");
+        return;
+      }
+      // The worker persists the assistant row at turn end; merge retries
+      // until that row exists so the screenshot survives reload.
+      let saved = false;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          await appendConversationMessage(conversationId, { messageId, images });
+          saved = true;
+          break;
+        } catch {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+      }
+      if (!saved) {
+        setNotice("Screenshot could not be saved to conversation history. It is shown here but may disappear after refresh.");
+      }
+    },
+    onBackgroundPending: entries => {
+      for (const entry of entries) {
+        const operationId = entry.operation?.operationId;
+        if (!operationId || backgroundToolNoticeRef.current.has(operationId)) continue;
+        backgroundToolNoticeRef.current.add(operationId);
+        setNotice("Another chat has a local tool waiting for this device. Open that chat so it can run it.");
+        break;
+      }
+    }
+  });
+
   // The tracker holds one account's tasks. When that identity changes — signing
   // out, or signing in as somebody else — this screen has nothing of its own left
   // to watch, so it drops the pointers. It does not and cannot stop the tasks
@@ -1841,6 +2244,66 @@ export default function ChatPage() {
     .map(view => view.taskId)
     .sort()
     .join("|"), [taskRuns, trackedTasks]);
+
+  // Durable (worker) clarification for the open conversation, surfaced in
+  // the bottom HITL box instead of an in-message form.
+  const durableHitl = useMemo(() => {
+    if (!activeConvId) return null;
+    for (const view of trackedTasks || []) {
+      const task = view?.task;
+      if (!task || String(view.conversationId || task.conversationId || "") !== String(activeConvId)) continue;
+      if (!taskActionsFor(task).answer) continue;
+      const clarification = taskClarificationFor(task);
+      if (clarification) {
+        return {
+          taskId: task.taskId,
+          clarificationId: clarification.clarificationId,
+          question: clarification.question,
+          options: clarification.options
+        };
+      }
+    }
+    return null;
+  }, [trackedTasks, activeConvId]);
+
+  const activeHitl = pendingClarification
+    ? {
+        kind: "fast",
+        questions: [{
+          question: pendingClarification.question,
+          options: pendingClarification.options.map((label, i) => ({ label, recommended: i === 0 }))
+        }]
+      }
+    : durableHitl
+      ? {
+          kind: "durable",
+          questions: [{
+            question: durableHitl.question,
+            options: durableHitl.options.map((label, i) => ({ label, recommended: i === 0 }))
+          }]
+        }
+      : null;
+
+  const submitHitl = async answers => {
+    const answer = Array.isArray(answers) ? String(answers[0] || "").trim() : "";
+    if (activeHitl?.kind === "fast") {
+      setHitlSummary(answer ? `Your answer: ${answer}` : "You skipped the question.");
+      answerClarification(answer);
+      return;
+    }
+    if (activeHitl?.kind === "durable") {
+      setHitlSubmitting(true);
+      try {
+        const text = answer || "Skipped — use your best judgment where safe; do not proceed with irreversible actions without explicit approval.";
+        await answerTaskTurn(durableHitl.taskId, durableHitl.clarificationId, text);
+        setHitlSummary(answer ? `Your answer: ${answer}` : "You skipped the question.");
+      } catch {
+        setHitlSummary("Could not send that answer. The question is still open.");
+      } finally {
+        setHitlSubmitting(false);
+      }
+    }
+  };
 
   useEffect(() => {
     if (!liveTaskKey) return undefined;
@@ -2461,18 +2924,41 @@ export default function ChatPage() {
     if (record.state === "completed") {
       if (loadedTaskRef.current !== conversationId) return;
       let answer = record.output?.text || "";
-      // The task record is the normal source, but the conversation is the
-      // durable source of truth for deployments that return only output
-      // metadata in a terminal detail response. Reconcile it before ending the
-      // live turn, without switching chats or issuing a page reload.
-      if (!answer && conversationId) {
+      // The conversation is the durable source of truth for the settled
+      // turn — including image attachments the worker persisted with it
+      // (screenshots, searched or generated images), which the task record
+      // itself does not carry. Always reconcile the saved row before
+      // ending the live turn: fetching only when the text is empty was why
+      // images appeared solely after a refresh. A late text-only completion
+      // must never overwrite attachments already on the turn either.
+      let savedImages = [];
+      if (conversationId) {
         try {
           const conversation = await getConversation(conversationId);
-          const saved = conversation?.messages?.find(message =>
-            message.role === "assistant" &&
-            String(message.messageId || "") === String(record.output?.messageId || record.assistantMessageId || "")
-          );
-          answer = String(saved?.content || "");
+          if (loadedTaskRef.current !== conversationId) return;
+          const wantedId = String(record.output?.messageId || record.assistantMessageId || "");
+          const saved =
+            conversation?.messages?.find(message =>
+              message.role === "assistant" && String(message.messageId || "") === wantedId
+            ) ||
+            [...(conversation?.messages || [])].reverse().find(message => message.role === "assistant");
+          if (!answer) answer = String(saved?.content || "");
+          if (Array.isArray(saved?.images)) {
+            savedImages = saved.images
+              .filter(image => typeof image?.dataUrl === "string" && image.dataUrl.startsWith("data:image/"))
+              .map(image => ({
+                dataUrl: image.dataUrl,
+                mimeType: image.mimeType || "image/jpeg",
+                name: image.name || "image",
+                width: image.width || 0,
+                height: image.height || 0,
+                path: image.path || "",
+                sha256: image.sha256 || "",
+                imageUrl: image.imageUrl || "",
+                pageUrl: image.pageUrl || "",
+                provider: image.provider || ""
+              }));
+          }
         } catch {
           // The next tracker reconciliation can retry the detail read; never
           // manufacture a success or replace a useful task error here.
@@ -2488,6 +2974,20 @@ export default function ChatPage() {
           artifact: answer ? artifactFromResponse(answer) : undefined
         })
       );
+      if (savedImages.length > 0) {
+        // Merge, never replace: images already attached live (fast path or
+        // an earlier settle) keep their place, and duplicates by bytes are
+        // dropped so a repeated settle cannot grow a second gallery.
+        setMessages(previous => previous.map(message => {
+          if (message.id !== run.assistantId) return message;
+          const existing = new Set((message.images || []).map(image => image.dataUrl));
+          const merged = (message.images || []).slice();
+          for (const image of savedImages) {
+            if (!existing.has(image.dataUrl)) merged.push(image);
+          }
+          return merged.length === (message.images || []).length ? message : { ...message, images: merged };
+        }));
+      }
       refreshConversations().catch(() => {});
       refreshUsage();
       return;
@@ -2694,11 +3194,13 @@ export default function ChatPage() {
       cachedFetchProviderConfig(),
       cachedFetchSharedModelStatus().catch(() => null),
       cachedFetchOmniRouteStatus().catch(() => null),
+      fetchServerHealth().catch(() => null),
     ])
-      .then(([stored, sharedStatus, gatewayStatus]) => {
+      .then(([stored, sharedStatus, gatewayStatus, health]) => {
         setConfig(stored);
         setShared(sharedStatus);
         setOmniroute(gatewayStatus);
+        setVupsConfigured(health ? health.features?.vupsConfigured !== false : null);
         // fetchProviderConfig() resolves to data.config, which carries no
         // modelType; the preference comes from fetchFreeModels() above.
         return cachedFetchProviderModels()
@@ -2739,13 +3241,13 @@ export default function ChatPage() {
         models: providerModels,
         shared,
         omniroute,
-        vups: true,
+        vups: vupsConfigured !== false,
         modelType,
         freeCatalog,
         combo: comboState,
         localModels
       }),
-    [providerModels, shared, omniroute, modelType, freeCatalog, comboState, localModels]
+    [providerModels, shared, omniroute, vupsConfigured, modelType, freeCatalog, comboState, localModels]
   );
 
   useEffect(() => {
@@ -2763,12 +3265,19 @@ export default function ChatPage() {
     ) {
       return;
     }
-    const restored = resolveSelection(catalog, stored) || fallbackRow(catalog);
+    const storedRow = resolveSelection(catalog, stored);
+    const restored = storedRow || fallbackRow(catalog);
     if (!restored) return;
     const next = selectionFromRow(restored);
     setSelection((current) => {
-      const currentKey = resolveSelection(catalog, current)?.key || "";
+      const currentRow = resolveSelection(catalog, current);
+      const currentKey = currentRow?.key || "";
       if (currentKey === restored.key) return current;
+      // Preserve an explicit user pick and any already-valid selection
+      // during catalogue refreshes; only a stored choice may replace an
+      // automatic fallback chosen while rows were still loading.
+      if (userPickedModelRef.current && currentRow) return current;
+      if (currentRow && !storedRow) return current;
       saveStoredSelection(next);
       return next;
     });
@@ -2792,6 +3301,36 @@ export default function ChatPage() {
     if (!localChoice) return;
     setSelection(selectionFromRow(localChoice));
   }, [online, catalogReady, localModelsSettled, catalog, activeRow?.local]);
+
+  // The stored selection is one global choice, but a conversation has a kind:
+  // opening a Local Chat under a stored cloud chip strands every send behind
+  // the Local Chat refusal, and opening a cloud chat under an auto-picked
+  // local chip does the mirror damage. Entering a chat of the other family
+  // re-aligns the selection without saving it, so the stored choice still
+  // owns the next cloud chat.
+  const chatFamilyRef = useRef(null);
+  useEffect(() => {
+    const inLocal =
+      Boolean(activeConvId) && (isLocalChat(activeConvId) || isNativeLocalChatId(activeConvId));
+    const inCloud =
+      Boolean(activeConvId) && !inLocal && !String(activeConvId).startsWith("local-");
+    const family = inLocal ? "local" : inCloud ? "cloud" : null;
+    if (!family) {
+      chatFamilyRef.current = null;
+      return;
+    }
+    if (chatFamilyRef.current === family) return;
+    if (!catalogReady || !localModelsSettled || catalog.length === 0) return;
+    chatFamilyRef.current = family;
+    const current = resolveSelection(catalog, selection);
+    if (family === "local" && current && !current.local) {
+      const localChoice = catalog.find(row => row.local && !row.disabled);
+      if (localChoice) setSelection(selectionFromRow(localChoice));
+    } else if (family === "cloud" && current?.local) {
+      const restored = resolveSelection(catalog, loadStoredSelection());
+      if (restored && !restored.local) setSelection(selectionFromRow(restored));
+    }
+  }, [activeConvId, catalog, catalogReady, localModelsSettled, selection]);
 
   const liveTaskTurnIds = new Set(
     Object.values(taskRuns)
@@ -2859,6 +3398,23 @@ export default function ChatPage() {
   function changeModel(row) {
     const next = selectionFromRow(row);
     if (!next) return;
+    userPickedModelRef.current = true;
+    // A Local Chat can only be answered on this device, and a cloud chat only
+    // by a cloud model. Picking across that line is the user choosing the
+    // other kind of chat, so it starts the new chat instead of leaving a
+    // cloud chip stranded over a Local Chat that every send then refuses.
+    const inLocalChat =
+      Boolean(activeConvId) && (isLocalChat(activeConvId) || isNativeLocalChatId(activeConvId));
+    const inCloudChat =
+      Boolean(activeConvId) && !inLocalChat && !String(activeConvId).startsWith("local-");
+    const switchesFamily =
+      !sendingRef.current &&
+      !loading &&
+      ((row?.local && inCloudChat) || (!row?.local && inLocalChat));
+    if (switchesFamily) {
+      syncTaskParam(null);
+      resetConversation();
+    }
     setSelection(next);
     saveStoredSelection(next);
   }
@@ -2926,7 +3482,13 @@ export default function ChatPage() {
       // A side-task run answers its own approvals in the workspace panel.
       // Denying them here would stop work this page does not own.
       if (isSideTaskOperation(prompt.operationId)) return;
-      if (!activeOperation || (prompt.operationId && prompt.operationId !== activeOperation)) {
+      // A durable task operation carries the backend operation id, which can
+      // never equal this page's streaming turn id. The task-tool executor
+      // tracks the ids it is running right now; those prompts are this page's
+      // to answer, so they render their card like any local turn prompt.
+      const isDurableOperation =
+        Boolean(prompt.operationId) && activeOperationIdsRef.current?.has(prompt.operationId) === true;
+      if (!isDurableOperation && (!activeOperation || (prompt.operationId && prompt.operationId !== activeOperation))) {
         // Nothing on this page can answer it, so the request is withdrawn rather
         // than left open. The line says withdrawn, not declined: no user voted.
         respondDesktopToolApproval(prompt.requestId, "deny").catch(() => {});
@@ -3324,7 +3886,7 @@ export default function ChatPage() {
   async function beforeComposerSend(text, attachments, meta) {
     if (sendingRef.current || loading) return false;
     if (!canSubmitComposer(text, attachments)) return false;
-    const entry = classifySlash(text);
+    const entry = classifySlash(text, installedSkills);
     if (entry.kind === "command") return runSlashCommand(entry.command, entry.args);
     // A lone slash is an unfinished command, not a message. It is never sent,
     // and the draft keeps the character the user typed so they can finish it.
@@ -3381,6 +3943,14 @@ export default function ChatPage() {
         "This is a Local Chat. Its messages stay on this device's local runtime, so a cloud model cannot answer here. Start a new chat to use a cloud model."
       );
       return false;
+    }
+    if (entry.kind === "skill") {
+      // A skill pick is a send, so it clears the same guard rails above
+      // (model availability and Local Chat isolation) before the composer
+      // clears its draft. handleSend loads the real instructions after the
+      // native policy is set and prepends them to this request only.
+      pendingSkillRef.current = entry.skillId;
+      return true;
     }
     if (images.length > 0) {
       if (selectedRow?.combo) {
@@ -3559,7 +4129,7 @@ export default function ChatPage() {
     const wasActive = Boolean(activeRow && !activeRow.shared && activeRow.configId === row.configId);
     setProviderModels(remaining);
     if (wasActive) {
-      const fallback = fallbackRow(buildCatalog({ models: remaining, shared, vups: true, modelType, freeCatalog }));
+      const fallback = fallbackRow(buildCatalog({ models: remaining, shared, vups: vupsConfigured !== false, modelType, freeCatalog }));
       const next = fallback ? selectionFromRow(fallback) : null;
       setSelection(next);
       saveStoredSelection(next);
@@ -3586,12 +4156,13 @@ export default function ChatPage() {
     setComposerWarning("");
     setGeneratedImage(null);
     setImageError("");
-    const fresh = catalog.find((row) => row.vups);
-    if (fresh) {
-      const next = selectionFromRow(fresh);
-      setSelection(next);
-      saveStoredSelection(next);
-    }
+    // Preserve the current selection object across New Task. Resolving it
+    // against a still-loading catalogue and falling back to the first row
+    // silently replaced a valid saved choice with a temporary default.
+    const current = resolveSelection(catalog, selection);
+    const next = selectionFromRow(current || fallbackRow(catalog)) || selection;
+    setSelection(next);
+    if (next) saveStoredSelection(next);
   }
 
   // Called by the composer with real Files (picker, drop, paste, or Android
@@ -3899,6 +4470,7 @@ export default function ChatPage() {
   // chat is already bound but this render still sees the old workspace, so the
   // turn is given the folder directly instead of reading a stale value.
   async function handleSend(text, retryHistory, meta, carriedWorkspace) {
+    const resumeSteps = Array.isArray(meta?.resumeSteps) ? meta.resumeSteps : [];
     const rawAttachments = Array.isArray(meta?.attachments) ? meta.attachments : [];
     const retryUserMessageId = typeof meta?.retryUserMessageId === "string" ? meta.retryUserMessageId : "";
     const failedAttachments = rawAttachments.filter(
@@ -3910,7 +4482,7 @@ export default function ChatPage() {
     const imageItems = attachmentItems.filter((item) => item.dataUrl);
     const textFiles = readyTextAttachments(attachmentItems);
     const imagePayload = toPayloadImages(imageItems);
-    const requestText = contentWithTextAttachments(text, textFiles);
+    let requestText = contentWithTextAttachments(text, textFiles);
 
     if (
       sendingRef.current ||
@@ -4022,6 +4594,7 @@ export default function ChatPage() {
     if (sendingRef.current) return;
     sendingRef.current = true;
     localStopRequestedRef.current = false;
+    setHitlSummary("");
     setNotice("");
     setComposerWarning("");
     let sendWorkspace = carriedWorkspace || chatWorkspace;
@@ -4072,7 +4645,13 @@ export default function ChatPage() {
     };
     const baseMessages = retryHistory ?? [...messages, userMsg];
 
-    const history = requestHistory(baseMessages).slice(-40);
+    // A greeting-only turn is answered as only a greeting: the request
+    // payload carries just the current message, never prior conversation
+    // (which would invite continuing an old task instead of greeting back).
+    // The on-screen transcript keeps the full history untouched.
+    const history = isGreetingOnlyRequest(text)
+      ? requestHistory([userMsg]).slice(-40)
+      : requestHistory(baseMessages).slice(-40);
     const assistantId = generateId();
     const assistantAt = new Date().toISOString();
     const activityRunId = generateId();
@@ -4122,17 +4701,37 @@ export default function ChatPage() {
       // both bump the request sequence, so the guard below is the whole check.
       if (!isCurrentRequest(seq)) return;
 
+      // A skill picked in the slash menu loads its real instructions into
+      // this request only (the stored user message stays what was typed).
+      if (pendingSkillRef.current) {
+        const skillId = pendingSkillRef.current;
+        pendingSkillRef.current = "";
+        try {
+          const loaded = await executeDesktopTool("use_skill", { id: skillId });
+          const instructions = loaded?.data?.instructions || loaded?.data?.content || loaded?.data?.text || "";
+          if (loaded?.ok && instructions) {
+            requestText = `[Skill instructions for ${skillId}]\n${instructions}\n\n---\n\n${requestText}`;
+          } else {
+            setNotice(`Could not load the ${skillId} skill yet. Sending your message without it.`);
+          }
+        } catch (skillError) {
+          setNotice(`Could not load the ${skillId} skill: ${skillError?.message || skillError}`);
+        }
+        if (!isCurrentRequest(seq)) return;
+      }
+
       // A local turn runs on this PC, so its native tools do not depend on the
       // cloud tool endpoint, and a local image turn still gets them.
       const useDesktopTools =
         nativeShell === NATIVE_SHELLS.windows &&
         nativePolicyReady &&
         (Boolean(workspaceOwner) || looksLikeDesktopActionRequest(requestText)) &&
-        // A stale session probe must not turn an explicit Windows action into
-        // ordinary chat, where the model can only refuse the operation.
+        // A workspace action/inspect turn reaches the tools too: project
+        // creation is not a narrow open/launch command. Greetings offer none.
         (Boolean(selectedRow?.local) ||
           (imagePayload.length === 0 &&
-            looksLikeDesktopActionRequest(requestText)));
+            (looksLikeDesktopActionRequest(requestText) ||
+              (Boolean(sendWorkspace?.path) && requestAllowsTools(requestText)))));
       // Local tools are a bonus on a plain question but the whole point of the
       // turn once a project folder is picked, so only the second case owes the
       // user an explanation when the server cannot run them.
@@ -4154,6 +4753,13 @@ export default function ChatPage() {
         operationId: assistantId,
         chatId: chatScopeId || undefined,
         userText: requestText || text,
+        onRetryStatus: handleRetryStatus,
+        onAskUser: askUserInChat,
+        onGroupedApproval: permissionMode === "ask" ? askGroupedApproval : undefined,
+        fallbackModels: (providerModels || [])
+          .filter(entry => entry?.configId && selectedRow?.configId && entry.configId === selectedRow.configId && entry.model && entry.model !== modelKey)
+          .map(entry => entry.model)
+          .slice(0, 4),
         // Only this chat's folder is in scope. Another chat's workspace can
         // never be searched just because it exists in the app.
         searchRoots: sendWorkspace?.path ? [sendWorkspace.path] : [],
@@ -4386,6 +4992,7 @@ export default function ChatPage() {
                     workspaceRoot: sendWorkspace?.path || "",
                     executeTool: (tool, args) =>
                       executeDesktopTool(tool, args, { operationId: assistantId, chatId: chatScopeId }),
+                    priorSteps: options.priorToolSteps || [],
                     callModel: (modelName, modelOptions) => chatLocalModelTurn(modelName, modelOptions),
                     onChunk: options.onChunk,
                     onDiscard: options.onDiscard,
@@ -4837,7 +5444,21 @@ export default function ChatPage() {
           throw error;
         }
       }
-      if (durableChatRun({ prompt, images: imagePayload, nativeTools: useDesktopTools && !selectedRow?.combo })) {
+      // Combo with a project folder picked is a tools turn even when the
+      // wording is not a bare open/launch command: the folder is the point.
+      const comboDesktopTools =
+        Boolean(selectedRow?.combo) &&
+        nativeShell === NATIVE_SHELLS.windows &&
+        nativePolicyReady &&
+        Boolean(workspaceOwner) &&
+        (Boolean(sendWorkspace?.path) || looksLikeDesktopActionRequest(requestText));
+      const durableDesktopTools = Boolean(selectedRow?.combo) && (useDesktopTools || comboDesktopTools);
+      if (durableChatRun({
+        prompt,
+        images: imagePayload,
+        nativeTools: useDesktopTools && !selectedRow?.combo,
+        desktopTools: durableDesktopTools
+      })) {
         serverOwnedTurnRef.current = true;
         serverOwned = true;
         const previous = uncertainSubmissionRef.current;
@@ -4885,6 +5506,7 @@ export default function ChatPage() {
               images: imagePayload,
               combo: Boolean(selectedRow?.combo),
               pluginTools: true,
+              desktopTools: durableDesktopTools,
               retryUserMessageId
             }),
             idempotencyKey: key
@@ -5013,7 +5635,7 @@ export default function ChatPage() {
           throw error;
         }
         try {
-          result = await runDesktopToolChat(requestOptions);
+          result = await runDesktopToolChat({ ...requestOptions, resumeSteps });
         } catch (error) {
           const reason = DESKTOP_TOOL_FALLBACK_REASONS[error?.code];
           if (!reason) throw error;
@@ -5054,11 +5676,38 @@ export default function ChatPage() {
           saveWarning: result?.saveWarning ? presentSaveWarning(result.saveWarning.code) : null
         })
       );
+      if (Array.isArray(result?.images) && result.images.length > 0) {
+        setMessages((prev) =>
+          prev.map(message =>
+            message.id === assistantId ? { ...message, images: [...(message.images || []), ...result.images] } : message
+          )
+        );
+        const imageConversationId = result.conversationId || requestOptions.conversationId || activeConvId;
+        if (imageConversationId && !String(imageConversationId).startsWith("local-")) {
+          appendConversationMessage(imageConversationId, { messageId: assistantId, images: result.images }).catch(() => {
+            setNotice("Screenshot could not be saved to conversation history. It is shown here but may disappear after refresh.");
+          });
+        }
+      }
       await refreshConversations();
     } catch (error) {
       if (!isCurrentRequest(seq)) return;
       if (error?.name === "AbortError") {
         setMessages((prev) => cancelTurn(prev, assistantId));
+        // A stopped stream keeps its partial text on the server too, so a
+        // refresh cannot erase what was already on screen.
+        if (
+          streamedContent.trim() &&
+          activeConvId &&
+          !String(activeConvId).startsWith("local-")
+        ) {
+          await appendConversationMessage(activeConvId, {
+            role: "assistant",
+            content: streamedContent,
+            messageId: assistantId,
+            status: "interrupted"
+          }).catch(() => {});
+        }
         await refreshConversations();
         return;
       }
@@ -5074,10 +5723,97 @@ export default function ChatPage() {
           error,
           modelLabel: selectedRow?.name || modelKey,
           content: fallbackContent,
+          toolSteps: Array.isArray(error.toolSteps) && error.toolSteps.length > 0 ? error.toolSteps : null,
           recoverArtifact: (status) =>
             fallbackContent && !inlineRequested ? artifactFromResponse(fallbackContent, { status }) : null
         }).messages
       );
+      // Persist the failed turn itself (status, error, progress, screenshots)
+      // before the refresh below replaces local state from the server —
+      // otherwise a fast-path failure vanishes from history entirely.
+      if (!submissionFailedRef.current) {
+        const serverConversationId = error.conversationId || activeConvId;
+        if (serverConversationId && !String(serverConversationId).startsWith("local-")) {
+          const presentation = presentChatError(error, { modelLabel: selectedRow?.name || modelKey });
+          const progress = (error.toolSteps || []).map((step, index) => ({
+            seq: index + 1,
+            at: new Date().toISOString(),
+            phase: "tool",
+            status: step.ok ? "completed" : "failed",
+            message: step.label || step.tool || "",
+            tool: step.tool || "",
+            path: step.data?.path || step.args?.path || "",
+            code: step.error?.code || "",
+            callId: step.callId || "",
+            key: `tool:${step.callId || index}`
+          }));
+          const failedImages = [];
+          for (const step of error.toolSteps || []) {
+            if (step?.tool === "capture_screen" && typeof step?.data?.dataUrl === "string") {
+              failedImages.push({
+                dataUrl: step.data.dataUrl,
+                mimeType: step.data.mimeType || "image/jpeg",
+                name: step.data.screenshotId ? `${step.data.screenshotId}.jpg` : "screenshot.jpg",
+                width: step.data.width || 0,
+                height: step.data.height || 0,
+                path: step.data.path || "",
+                sha256: step.data.sha256 || ""
+              });
+            } else if (step?.tool === "search_images" && Array.isArray(step?.data?.images)) {
+              for (const image of step.data.images) {
+                if (typeof image?.dataUrl === "string") {
+                  failedImages.push({
+                    dataUrl: image.dataUrl,
+                    mimeType: image.mimeType || "image/jpeg",
+                    name: image.name || image.title || "image.jpg",
+                    width: image.width || 0,
+                    height: image.height || 0,
+                    path: "",
+                    sha256: "",
+                    imageUrl: image.imageUrl || "",
+                    pageUrl: image.pageUrl || "",
+                    provider: image.provider || ""
+                  });
+                }
+              }
+            } else if (step?.tool === "generate_image" && typeof step?.data?.image === "string") {
+              failedImages.push({
+                dataUrl: step.data.image,
+                mimeType: step.data.mimeType || "image/png",
+                name: "generated-image.png",
+                width: 0,
+                height: 0,
+                path: "",
+                sha256: step.data.sha256 || ""
+              });
+            }
+          }
+          const imagesToAttach = failedImages.slice(0, 4);
+          if (imagesToAttach.length > 0) {
+            // The images exist and were validated before the model failed;
+            // show them on the failed turn now instead of hiding them
+            // behind the error until a refresh.
+            setMessages(previous => previous.map(message => {
+              if (message.id !== assistantId) return message;
+              const existing = new Set((message.images || []).map(image => image.dataUrl));
+              const merged = (message.images || []).slice();
+              for (const image of imagesToAttach) {
+                if (!existing.has(image.dataUrl)) merged.push(image);
+              }
+              return { ...message, images: merged };
+            }));
+          }
+          await appendConversationMessage(serverConversationId, {
+            role: "assistant",
+            content: fallbackContent || presentation.message,
+            messageId: assistantId,
+            status: "failed",
+            errorCode: String(error?.code || "").slice(0, 60),
+            progress,
+            images: imagesToAttach
+          }).catch(() => {});
+        }
+      }
       await refreshConversations();
       // A message that never reached the server is not a failed answer, it is a
       // message the user still has to send. The composer puts the text and the
@@ -5199,6 +5935,22 @@ export default function ChatPage() {
     if (hadTurn) refreshConversations().catch(() => {});
     if (hadTurn || hadImage) refreshUsage();
   }
+
+  // Escape cancels the active generation through the same handleStop path as
+  // the composer's square Stop button. It never fires while the HITL box
+  // owns the keyboard (Escape there means skip) or while a lightbox is open.
+  useEffect(() => {
+    if (!loading && !imageGenerating) return undefined;
+    const onKeyDown = event => {
+      if (event.key !== "Escape") return;
+      if (activeHitl) return;
+      if (document.querySelector(".vr-lightbox")) return;
+      event.preventDefault();
+      handleStop();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [loading, imageGenerating, activeHitl]);
 
   const CONTINUE_INSTRUCTION =
     "Continue from exactly where you stopped. Do not repeat any previously generated text — output only the continuation.";
@@ -5391,8 +6143,35 @@ export default function ChatPage() {
     // Live attachments still carry their data URLs, so a retry resends the
     // image; attachments restored from history (metadata only) fall back to
     // a text-only retry rather than failing.
-    handleSend(lastUser.content, history, { attachments, retryUserMessageId });
+    // A failed desktop turn keeps its completed steps on the row: resuming
+    // from them means the retry continues the same task instead of launching
+    // apps and repeating operations that already succeeded.
+    const failedTurn = messages[lastUserIdx + 1];
+    const resumeSteps =
+      failedTurn?.status === "failed" && Array.isArray(failedTurn.toolSteps) && failedTurn.toolSteps.length > 0
+        ? failedTurn.toolSteps
+        : [];
+    handleSend(lastUser.content, history, { attachments, retryUserMessageId, resumeSteps });
   }
+
+  // "Try another model" on a failed desktop turn: pick a model first, then
+  // resume the same failed turn (with its completed steps) under the new
+  // selection instead of abandoning the task and making the user re-ask.
+  const [resumeAfterSwitch, setResumeAfterSwitch] = useState(false);
+  const handleRetryRef = useRef(handleRetry);
+  handleRetryRef.current = handleRetry;
+  function handleSwitchModel() {
+    const failed = [...messages]
+      .reverse()
+      .find((message) => message.role === "assistant" && message.status === "failed" && Array.isArray(message.toolSteps) && message.toolSteps.length > 0);
+    setResumeAfterSwitch(Boolean(failed));
+    setOpenModelSignal((value) => value + 1);
+  }
+  useEffect(() => {
+    if (!resumeAfterSwitch || loading) return;
+    setResumeAfterSwitch(false);
+    handleRetryRef.current?.();
+  }, [activeRow?.key, resumeAfterSwitch, loading]);
 
   return (
     <>
@@ -5483,7 +6262,7 @@ export default function ChatPage() {
             onProjectSaveChooseFolder={chooseProjectFolderForSave}
             onRetry={handleRetry}
             onContinue={handleContinue}
-            onSwitchModel={() => setOpenModelSignal((value) => value + 1)}
+            onSwitchModel={handleSwitchModel}
             onOpenSettings={() => navigate("/settings")}
             onContinueNewChat={handleContinueInNewChat}
             contextHandoffState={handoffState}
@@ -5594,7 +6373,44 @@ export default function ChatPage() {
               </button>
             </div>
           ) : null}
+          {pendingGrouped ? (
+            <div className="vr-clarification" role="group" aria-label="Permission for this task">
+              <p className="vr-task-question">
+                VupsRouter needs permission to {[
+                  pendingGrouped.categories.includes("computer")
+                    ? `control ${pendingGrouped.apps.length ? pendingGrouped.apps.join(", ") : "the requested applications"}`
+                    : null,
+                  pendingGrouped.categories.includes("files")
+                    ? `access your authorized workspace${pendingGrouped.workspacePath ? ` (${pendingGrouped.workspacePath})` : ""}`
+                    : null
+                ].filter(Boolean).join(" and ") || "run this task"} to complete this task.
+              </p>
+              <p className="vr-task-meta">
+                Approving covers this task only. Deletions and overwrites will still ask for their exact target.
+              </p>
+              <div className="vr-task-options" role="group" aria-label="Permission decision">
+                <button type="button" className="vr-task-option" onClick={() => answerGrouped(true)}>
+                  Approve task
+                </button>
+                <button type="button" className="vr-task-option" onClick={() => answerGrouped(false)}>
+                  Deny
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {hitlSummary && !activeHitl ? (
+            <p className="vr-hitl-summary" role="status">{hitlSummary}</p>
+          ) : null}
           <div className="vr-prompt-bar-wrap">
+            {activeHitl ? (
+              <HitlQuestionBox
+                questions={activeHitl.questions}
+                submitting={hitlSubmitting}
+                onSubmitAll={submitHitl}
+                onSkipAll={() => submitHitl([""])}
+              />
+            ) : (
+              <>
             <PromptBar
               placeholder={
                 !canChat
@@ -5614,7 +6430,9 @@ export default function ChatPage() {
                           : "Ask anything - your provider, your key, your model..."
               }
               models={catalog}
-              commands={COMPOSER_COMMANDS}
+              modelsLoading={!catalogReady}
+              commands={skillCommands}
+              sources={pluginSources}
               defaultModel={activeModelKey}
               onModelChange={changeModel}
               onDeleteModel={requestDeleteModel}
@@ -5628,11 +6446,7 @@ export default function ChatPage() {
               onSend={(text, meta) => handleSend(text, null, meta, provisionedWorkspaceRef.current)}
               beforeSend={beforeComposerSend}
               onStop={handleStop}
-              onGenerateImage={handleGenerateImage}
               onAttach={pickAttachments}
-              onPickFolder={
-                nativeShell === NATIVE_SHELLS.windows ? pickFolderAttachments : undefined
-              }
               onReleaseFolder={releaseFolderAttachment}
               onPrepareAttachments={prepareComposerAttachments}
               onRetryAttachment={retryComposerAttachment}
@@ -5675,6 +6489,8 @@ export default function ChatPage() {
                   ? `${preferences.sendShortcut === "modifier" ? "Ctrl+Enter" : "Enter"} to send \u00b7 Shift+Enter for newline \u00b7 Camera and files open only when you tap them \u00b7 / lists commands`
                   : `${preferences.sendShortcut === "modifier" ? "Ctrl+Enter" : "Enter"} to send \u00b7 Shift+Enter for newline \u00b7 Attach images with the paperclip \u00b7 / lists commands`}
             </p>
+              </>
+            )}
           </div>
         </footer>
       </main>

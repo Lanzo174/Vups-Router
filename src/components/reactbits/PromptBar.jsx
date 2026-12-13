@@ -11,7 +11,6 @@ import {
   Delete02Icon,
   File02Icon,
   Folder02Icon,
-  FolderAddIcon,
   HelpCircleIcon,
   Key01Icon,
   Mic01Icon,
@@ -361,6 +360,7 @@ export default function PromptBar({
   sources = [],
   commands = [],
   models = DEFAULT_MODELS,
+  modelsLoading = false,
   defaultModel = '',
   onModelChange,
   onDeleteModel,
@@ -374,9 +374,7 @@ export default function PromptBar({
   onSend,
   beforeSend,
   onStop,
-  onGenerateImage,
   onAttach,
-  onPickFolder,
   onReleaseFolder,
   onPrepareAttachments,
   onRetryAttachment,
@@ -429,9 +427,7 @@ export default function PromptBar({
     onSend,
     beforeSend,
     onStop,
-    onGenerateImage,
     onAttach,
-    onPickFolder,
     onReleaseFolder,
     onPrepareAttachments,
     onRetryAttachment,
@@ -565,7 +561,6 @@ export default function PromptBar({
   const savedMissing = useMemo(() => missingSavedModelCount(models, savedIds), [models, savedIds]);
   const cursor = Math.min(active, Math.max(0, list.length - 1));
   const canSend = draft.trim().length > 0 || attachments.length > 0;
-  const canGenerate = draft.trim().length > 0 && !busy && !generating;
   const armed = busy || Boolean(preparing) || canSend;
   const folderFileCount = attachments.filter(
     item => item && item.status !== 'error' && item.kind !== 'image'
@@ -625,27 +620,6 @@ export default function PromptBar({
     lastExternalFiles.current = externalFilesSignal;
     if (externalFiles?.length) collectFiles(externalFiles);
   }, [externalFilesSignal, externalFiles, collectFiles]);
-
-  const pickFolder = async () => {
-    if (!latest.current.onPickFolder || scanning || preparing) return;
-    setScanning(true);
-    setAttachError('');
-    try {
-      const result = await latest.current.onPickFolder({ existing: attachmentsRef.current });
-      if (!result) return;
-      const items = Array.isArray(result) ? result : result.items;
-      const nextSummary = Array.isArray(result) ? null : result.summary;
-      setAttachments(current => [...current, ...(items || [])]);
-      if (nextSummary) {
-        setSummary(current => mergeSelectionSummary(current, nextSummary));
-        setSummaryOpen(false);
-      }
-    } catch (error) {
-      setAttachError(error?.message || 'That folder could not be attached.');
-    } finally {
-      setScanning(false);
-    }
-  };
 
   const removeAttachment = index => {
     if (preparing) return;
@@ -938,6 +912,9 @@ export default function PromptBar({
 
   const pick = row => {
     if (!row || row.disabled) return;
+    // While the catalogue is still loading, rows may be a temporary partial
+    // set; picking one would silently replace the user's real selection.
+    if (open === 'model' && modelsLoading) return;
     if (open === 'model') {
       setModelKey(row.key);
       latest.current.onModelChange?.(row);
@@ -1484,10 +1461,12 @@ export default function PromptBar({
                 {list.length === 0 ? (
                   <div className="prompt-bar__empty">
                     {open === 'model'
-                      ? filterEmptyMessage(modelFilter, {
-                          query: modelQuery,
-                          savedCount: savedIds.length
-                        })
+                      ? modelsLoading
+                        ? 'Loading models…'
+                        : filterEmptyMessage(modelFilter, {
+                            query: modelQuery,
+                            savedCount: savedIds.length
+                          })
                       : `No matches for "${query}"`}
                   </div>
                 ) : null}
@@ -1777,24 +1756,6 @@ export default function PromptBar({
               <span>{level}</span>
             </button>
           ) : null}
-          {onGenerateImage ? (
-            <button
-              type="button"
-              className="prompt-bar__pick prompt-bar__generate"
-              aria-label="Generate an image from the prompt"
-              title="Generate an image from the prompt"
-              disabled={!canGenerate}
-              onMouseDown={e => e.preventDefault()}
-              onClick={() => {
-                if (!canGenerate) return;
-                closeMenus();
-                latest.current.onGenerateImage?.(draft.trim());
-              }}
-            >
-              <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={2} />
-              <span>Image</span>
-            </button>
-          ) : null}
           <span className="prompt-bar__spacer" />
           {showCamera ? (
             <button
@@ -1826,27 +1787,6 @@ export default function PromptBar({
           >
             <HugeiconsIcon icon={Attachment01Icon} size={15} strokeWidth={2} />
           </button>
-          {onPickFolder ? (
-            <button
-              type="button"
-              className="prompt-bar__tool"
-              aria-label="Add folder"
-              title={
-                folderFileCount >= 25
-                  ? 'Up to 25 folders and files per message'
-                  : 'Add a folder — contents are read only when you send'
-              }
-              disabled={scanning || Boolean(preparing) || folderFileCount >= 25}
-              onMouseDown={e => e.preventDefault()}
-              onClick={() => {
-                focusInput();
-                closeMenus();
-                pickFolder();
-              }}
-            >
-              <HugeiconsIcon icon={FolderAddIcon} size={15} strokeWidth={2} />
-            </button>
-          ) : null}
           {permissionControl ? (
             <div className="prompt-bar__permission" onPointerDown={closeMenus}>
               {permissionControl}

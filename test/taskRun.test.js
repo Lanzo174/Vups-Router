@@ -154,7 +154,7 @@ test("the wire body carries only the fields the task route reads", () => {
     workspacePath: "C:/project/Vups Router"
   });
   assert.deepEqual(Object.keys(body).sort(), [
-    "combo", "configId", "conversationId", "mode", "model", "pluginTools", "prompt", "providerId",
+    "combo", "configId", "conversationId", "desktopTools", "mode", "model", "pluginTools", "prompt", "providerId",
     "source", "temperature", "vups", "workspacePath"
   ].sort());
   assert.equal(body.prompt, "Build the report");
@@ -558,7 +558,7 @@ test("a task turn's rows are the backend's events, one line per operation", () =
   let messages = recordTurnProgress(start, "task-run-tsk_1", events, { runId: "task-run-tsk_1" });
   const turn = messages[1];
   assert.equal(turn.status, TURN_STATUS.STREAMING);
-  assert.deepEqual(turn.activity.map(row => row.label), ["Waiting for a free slot.", "Asking the model."]);
+  assert.deepEqual(turn.activity.map(row => row.label), ["Waiting for a free slot.", "Understanding your request…"]);
   assert.deepEqual(turn.activity.map(row => row.status), ["completed", "running"]);
   assert.equal(turn.content, "");
 
@@ -640,6 +640,14 @@ test("completed output updates only its turn without reloading another active ru
   assert.match(body, /finishReason:/);
   assert.doesNotMatch(body, /loadTask\(/);
   assert.match(body, /retry: true/);
+  // Persisted images reconcile live at settle: the conversation is fetched
+  // even when the task record already carries answer text, and the saved
+  // row's images merge onto the turn in place (no refresh needed), deduped
+  // by bytes so a repeated settle cannot grow a second gallery.
+  assert.match(body, /getConversation\(conversationId\)/);
+  assert.match(body, /savedImages/);
+  assert.doesNotMatch(body, /if \(!answer && conversationId\)/, "the fetch must not be gated on missing text");
+  assert.match(body, /existing\.has\(image\.dataUrl\)/);
   const adopt = functionBody("adoptTaskRunConversation");
   assert.match(adopt, /if \(activeConvId \|\| loading \|\| sendingRef\.current\) return;/);
   assert.match(adopt, /messages\.some\(message => message\.id === run\.assistantId\)/);
@@ -649,8 +657,9 @@ test("progress, questions and controls stay beside the assistant turn", () => {
   assert.match(chatPageSource, /liveTaskTurnIds/);
   assert.match(chatPageSource, /<TaskTurnPanel/);
   assert.match(chatPageSource, /syncTurnContent\(previous, run\.assistantId, partial\)/);
-  assert.match(taskPanelSource, /taskSummaryLine\(task\)/);
-  assert.match(taskPanelSource, /onAnswer\(taskId, clarification\.clarificationId, draft\)/);
+  assert.doesNotMatch(taskPanelSource, /taskSummaryLine\(task\)/, "no status summary beside ThoughtLine");
+  assert.doesNotMatch(taskPanelSource, /TaskClarification/, "questions moved to the bottom HITL box");
+  assert.match(chatPageSource, /await answerTaskTurn\(durableHitl\.taskId, durableHitl\.clarificationId, text\)/);
   assert.doesNotMatch(chatPageSource, /<Link to="\/tasks"/);
   assert.equal(chatPageSource.includes("Send as"), false);
 });

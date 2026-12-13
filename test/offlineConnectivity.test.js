@@ -176,6 +176,51 @@ test("browser online and offline events drive the same gate", async () => {
   assert.equal(manager.getState().reason, "navigator");
 });
 
+test("provider reachability is reported separately from backend reachability", async () => {
+  const down = managerWith(async () => ({
+    status: 200,
+    ok: true,
+    json: async () => ({ providerReachable: false })
+  }));
+  await down.probe();
+  assert.equal(down.getState().online, true, "the backend itself answered");
+  assert.equal(down.getState().backendReachable, true);
+  assert.equal(down.getState().providerReachable, false, "an unhealthy AI provider is its own layer");
+  down.stop?.();
+
+  const unknown = managerWith(async () => jsonResponse(200));
+  await unknown.probe();
+  assert.equal(unknown.getState().providerReachable, null, "no provider field means unknown, not healthy");
+  unknown.stop?.();
+});
+
+test("a failed probe schedules an automatic reprobe that recovers without a reload", async () => {
+  const scheduled = [];
+  let calls = 0;
+  const manager = managerWith(
+    async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("connect ECONNREFUSED");
+      return jsonResponse(200);
+    },
+    {
+      setTimeoutImpl: (callback, delay) => {
+        scheduled.push({ callback, delay });
+        return { unref() {} };
+      },
+      clearTimeoutImpl: () => {}
+    }
+  );
+  await manager.probe();
+  assert.equal(manager.getState().online, false);
+  assert.ok(scheduled.length >= 1, "a reprobe was scheduled after the failure");
+  assert.ok(scheduled.at(-1).delay <= 8000, "offline reprobes retry soon, not after a reload");
+  scheduled.at(-1).callback();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(manager.getState().online, true, "the scheduled reprobe reconnects on its own");
+  manager.stop?.();
+});
+
 test("subscribers are told about every transition and can detach", async () => {
   const manager = managerWith(async () => jsonResponse(200));
   let seen = 0;

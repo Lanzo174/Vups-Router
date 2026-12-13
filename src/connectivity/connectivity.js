@@ -44,6 +44,7 @@ function initialState(nav) {
     online: browserOnline,
     checking: false,
     backendReachable: browserOnline ? null : false,
+    providerReachable: null,
     lastCheckedAt: 0,
     reason: browserOnline ? "initial" : "navigator"
   });
@@ -64,6 +65,8 @@ export function createConnectivityManager({
   const listeners = new Set();
   let probeInFlight = null;
   let activeController = null;
+  let reprobeTimer = null;
+  let stopped = false;
 
   function emit(patch) {
     state = Object.freeze({ ...state, ...patch });
@@ -72,11 +75,35 @@ export function createConnectivityManager({
 
   function markOffline(reason) {
     activeController?.abort();
-    emit({ online: false, checking: false, backendReachable: false, reason });
+    emit({ online: false, checking: false, backendReachable: false, providerReachable: null, reason });
   }
 
-  function markOnline(reason) {
-    emit({ online: true, checking: false, backendReachable: true, reason });
+  function markOnline(reason, providerReachable = state.providerReachable) {
+    emit({ online: true, checking: false, backendReachable: true, providerReachable, reason });
+  }
+
+  // Automatic reconnection: while offline, re-probe on a short cadence; while
+  // online, refresh on a slow one. Without this, a backend that died (or a
+  // transient route failure) pinned the app offline until a manual reload,
+  // because the browser 'online' event alone never fires again.
+  function scheduleReprobe() {
+    if (stopped || !setTimeoutImpl) return;
+    if (reprobeTimer !== null) clearTimeoutImpl?.(reprobeTimer);
+    const delay = state.online ? 30000 : 8000;
+    reprobeTimer = setTimeoutImpl(() => {
+      reprobeTimer = null;
+      probe({ force: true }).catch(() => {});
+    }, delay);
+    reprobeTimer?.unref?.();
+  }
+
+  function stop() {
+    stopped = true;
+    if (reprobeTimer !== null) {
+      clearTimeoutImpl?.(reprobeTimer);
+      reprobeTimer = null;
+    }
+    activeController?.abort();
   }
 
   function subscribe(listener) {
@@ -120,8 +147,18 @@ export function createConnectivityManager({
           cache: "no-store",
           signal: controller?.signal
         });
-        if (responseIsReachable(response.status)) markOnline("probe");
-        else markOffline(`HTTP ${response.status}`);
+        if (responseIsReachable(response.status)) {
+          let providerReachable = state.providerReachable;
+          try {
+            const payload = typeof response.json === "function" ? await response.json() : null;
+            if (payload && typeof payload.providerReachable === "boolean") {
+              providerReachable = payload.providerReachable;
+            }
+          } catch {
+            // A body that fails to parse changes nothing about reachability.
+          }
+          markOnline("probe", providerReachable);
+        } else markOffline(`HTTP ${response.status}`);
       } catch (error) {
         markOffline(error?.name === "AbortError" ? "timeout" : "network");
       } finally {
@@ -129,6 +166,7 @@ export function createConnectivityManager({
         activeController = null;
         emit({ checking: false, lastCheckedAt: now() });
         probeInFlight = null;
+        scheduleReprobe();
       }
       return state;
     })();
@@ -175,7 +213,8 @@ export function createConnectivityManager({
     reportRequestFailure,
     reportRequestSuccess,
     handleBrowserOnline,
-    handleBrowserOffline
+    handleBrowserOffline,
+    stop
   };
 }
 
@@ -203,6 +242,7 @@ export function stopConnectivity() {
   stopBrowserEvents?.();
   stopBrowserEvents = null;
   started = false;
+  manager.stop?.();
 }
 
 export function getConnectivityState() {

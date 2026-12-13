@@ -159,7 +159,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - name: Check out the backend contract source
-        run: git clone --depth 1 https://github.com/CrazyVillainFF/Vups-Router-BE.git ../server
+        run: git clone --depth 1 https://github.com/Lanzo174/Vups-Router-BE.git ../server
       - run: npm run build
       - run: npx cap copy android
       - run: npm test
@@ -468,7 +468,7 @@ jobs:
           echo "build_tools=$BUILD_TOOLS" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - name: Check out the backend contract source
-        run: git clone --depth 1 https://github.com/CrazyVillainFF/Vups-Router-BE.git ../server
+        run: git clone --depth 1 https://github.com/Lanzo174/Vups-Router-BE.git ../server
       - run: npm run build
       - run: npx cap sync android
       - run: npm test
@@ -554,7 +554,7 @@ jobs:
           echo "build_tools=$BUILD_TOOLS" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - name: Check out the backend contract source
-        run: git clone --depth 1 https://github.com/CrazyVillainFF/Vups-Router-BE.git ../server
+        run: git clone --depth 1 https://github.com/Lanzo174/Vups-Router-BE.git ../server
       - run: npm run build
       - run: npx cap sync android
       - run: npm test

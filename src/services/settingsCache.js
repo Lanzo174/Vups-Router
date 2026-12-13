@@ -60,6 +60,13 @@ let cachedUserId = null;
 /** Global cache version - increments on invalidation. */
 let cacheVersion = 0;
 
+/** Per-key generations - let one mutation invalidate only its own resource. */
+const keyVersions = new Map();
+
+function versionForKey(key) {
+  return keyVersions.get(key) || 0;
+}
+
 /** Cached entries are considered fresh for five minutes. */
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -137,12 +144,13 @@ function buildKey(resourceKey, userId) {
 async function cachedGet(resourceKey, fetcher, { force = false, userId = null } = {}) {
   const key = buildKey(resourceKey, userId);
   const version = cacheVersion;
+  const keyVersion = versionForKey(key);
   const now = Date.now();
 
   // Return the cached value if it is fresh and not forcing a refresh.
   if (!force) {
     const cached = cache.get(key);
-    if (cached && now - cached.timestamp < CACHE_TTL_MS && cached.version === version) {
+    if (cached && now - cached.timestamp < CACHE_TTL_MS && cached.version === version && cached.keyVersion === keyVersion) {
       return cached.value;
     }
   }
@@ -168,13 +176,14 @@ async function cachedGet(resourceKey, fetcher, { force = false, userId = null } 
         }
         try {
           const response = await fetcher();
-          // Check if the cache was invalidated while we were fetching.
-          if (version !== cacheVersion) {
+          // Check if this resource (or the whole cache) was invalidated while
+          // fetching. A pre-delete response must never repopulate the cache.
+          if (version !== cacheVersion || keyVersion !== versionForKey(key) || controller.signal.aborted) {
             // Cache was invalidated - discard this result.
             throw new Error("Cache invalidated during fetch.");
           }
           const data = response && typeof response === "object" && "data" in response ? response.data : response;
-          cache.set(key, { value: data, timestamp: Date.now(), version });
+          cache.set(key, { value: data, timestamp: Date.now(), version, keyVersion });
           return data;
         } catch (error) {
           lastError = error;
@@ -212,7 +221,9 @@ async function cachedGet(resourceKey, fetcher, { force = false, userId = null } 
       if (inFlight.get(key) === promise) {
         inFlight.delete(key);
       }
-      abortControllers.delete(key);
+      if (abortControllers.get(key) === controller) {
+        abortControllers.delete(key);
+      }
     }
   })();
 
@@ -244,6 +255,7 @@ export function getSettingsUser() {
 /** Drop any cached value for the given key and cancel its in-flight request. */
 export function invalidateSettingsKey(key, userId = null) {
   const fullKey = buildKey(key, userId || cachedUserId);
+  keyVersions.set(fullKey, versionForKey(fullKey) + 1);
   cache.delete(fullKey);
   if (inFlight.has(fullKey)) {
     const controller = abortControllers.get(fullKey);
@@ -261,6 +273,7 @@ export function invalidateSettings() {
     controller.abort();
   }
   cache.clear();
+  keyVersions.clear();
   inFlight.clear();
   abortControllers.clear();
 }

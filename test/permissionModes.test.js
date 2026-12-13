@@ -207,9 +207,11 @@ test("the native layer, not the selector, decides every read", () => {
   assert.match(rustSource, /fn execute_guarded\(/);
   assert.match(rustSource, /code: "policy_changed"|"policy_changed"/);
   assert.match(rustSource, /still_current/);
-  // A one-time approval is answered but never stored; only an explicit
-  // "Allow Always (Only for This File)" reaches the exact-resource store.
-  assert.match(rustSource, /ApprovalDecision::Denied \| ApprovalDecision::Once => Ok\(\(\)\)/);
+  // A one-time approval is stored only as the expiring grouped task grant;
+  // permanent exact-resource storage still takes the explicit Always answer.
+  assert.match(rustSource, /ApprovalDecision::Denied => Ok\(\(\)\)/);
+  assert.match(rustSource, /ApprovalDecision::Once => \{\s*self\.remember_task_grant\(policy, prompt\);/);
+  assert.match(rustSource, /fn task_grant_covers\(/);
   assert.match(rustSource, /ApprovalDecision::AlwaysResource/);
   assert.match(rustSource, /fn action_persistable\(action: &str\) -> bool/);
   assert.doesNotMatch(rustSource, /scopes\.session\.reset\(\)/);

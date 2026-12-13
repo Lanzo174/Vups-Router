@@ -10,6 +10,7 @@ commands.allow = [
   "desktop_tool_grants_list",
   "desktop_tool_grant_revoke",
   "desktop_tool_grants_clear",
+  "desktop_tool_grant_task",
   "desktop_tool_approvals_cancel",
   "desktop_tool_cancel_operation"
 ]

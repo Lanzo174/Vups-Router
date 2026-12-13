@@ -86,6 +86,7 @@ const EMPTY_FORM = {
   compatibility: "openai",
   authMode: "pat",
   openapiBaseUrl: "",
+  accountId: "",
   status: "supported",
   registryId: ""
 };
@@ -97,11 +98,13 @@ const PROTOCOL_OPTIONS = [
   { value: "azure_openai", label: "Azure OpenAI — api-key header" },
   { value: "watsonx", label: "IBM watsonx — IAM token exchange" },
   { value: "qoder_cloud_agents", label: "Qoder Cloud Agents — session/event API" },
+  { value: "cloudflare_workers_ai", label: "Cloudflare Workers AI — REST API" },
+  { value: "pollinations", label: "Pollinations.ai — OpenAI-compatible" },
   { value: "local_gateway", label: "Local gateway — OpenAI-compatible" },
   { value: "native", label: "Other native API (unsupported)" }
 ];
 
-const SAVEABLE_COMPATIBILITY = new Set(["openai", "anthropic", "azure", "watsonx", "qoder"]);
+const SAVEABLE_COMPATIBILITY = new Set(["openai", "anthropic", "azure", "watsonx", "qoder", "cloudflare", "pollinations"]);
 
 const COMPATIBILITY_PROTOCOL = {
   openai: "openai_compatible",
@@ -109,6 +112,8 @@ const COMPATIBILITY_PROTOCOL = {
   azure: "azure_openai",
   watsonx: "watsonx",
   qoder: "qoder_cloud_agents",
+  cloudflare: "cloudflare_workers_ai",
+  pollinations: "pollinations",
   other: "native"
 };
 
@@ -118,6 +123,8 @@ function protocolHelp(type) {
   if (type === "azure_openai") return "Azure OpenAI v1 endpoint, e.g. https://{resource}.openai.azure.com/openai/v1. The key is sent in the api-key header and the model ID is your deployment name.";
   if (type === "watsonx") return "IBM watsonx: use your regional cluster URL plus ?project_id=YOUR_PROJECT_ID. The IBM Cloud API key is exchanged for an IAM token automatically.";
   if (type === "qoder_cloud_agents") return "Qoder Cloud Agents: Global (https://api.qoder.com) and China mainland (https://api.qoder.com.cn) both accept Personal Access Tokens or a service account key exchanged for a short-lived access token. One chat conversation keeps one Qoder session, the connection check never creates one, and Stop cancels the current turn.";
+  if (type === "cloudflare_workers_ai") return "Cloudflare Workers AI: enter your account ID and an API token with Workers AI Read/Edit permissions. Requests run through the account-scoped REST endpoint; model IDs keep their @cf/ prefix.";
+  if (type === "pollinations") return "Pollinations.ai: OpenAI-compatible generation at gen.pollinations.ai/v1. Use a secret key (sk_) — app keys (pk_) cannot authenticate generation. Model listing works without a key.";
   if (type === "local_gateway") return "Ollama, LM Studio, vLLM, or another local OpenAI-compatible gateway. The deployed backend cannot reach localhost.";
   if (type === "native") return "A provider-specific API that is not one of the implemented adapters. Saving and chat are disabled for this option.";
   return "OpenAI Chat Completions API. Use the base URL before /chat/completions, e.g. https://api.example.com/v1.";
@@ -185,6 +192,7 @@ function formFromProvider(provider, registryEntry) {
     compatibility: registryEntry?.compatibility || "openai",
     authMode: provider?.authMode || "pat",
     openapiBaseUrl: provider?.openapiBaseUrl || "",
+    accountId: provider?.accountId || "",
     status: registryEntry?.status || (provider ? "supported" : "listed"),
     registryId: registryEntry?.id || ""
   };
@@ -308,6 +316,7 @@ export default function SettingsPage({ embedded = false }) {
 
   const formDirty = formDiffersFromSaved(form, savedProvider);
   const isQoderForm = form?.providerType === "qoder_cloud_agents";
+  const isCloudflareForm = form?.providerType === "cloudflare_workers_ai";
   const qoderRegion = isQoderForm ? qoderRegionFor(form.baseUrl) : "global";
 
   function applyQoderRegion(regionId) {
@@ -429,6 +438,7 @@ export default function SettingsPage({ embedded = false }) {
         model: savedConfig.model || current.model,
         authMode: savedConfig.authMode || current.authMode,
         openapiBaseUrl: savedConfig.openapiBaseUrl ?? current.openapiBaseUrl,
+        accountId: savedConfig.accountId ?? current.accountId,
         apiKey: ""
       }));
       // The saved row is the source of truth for the catalogue: models merged
@@ -664,6 +674,11 @@ export default function SettingsPage({ embedded = false }) {
     }
     setProviders(current => current.filter(item => item.configId !== provider.configId));
     if (form?.configId === provider.configId) setForm(null);
+    // The backend confirmed the deletion; without this the 5-minute settings
+    // cache answers refresh() with the pre-delete list and the provider
+    // appears to come back.
+    invalidateSettingsKey('settings/providers');
+    invalidateSettingsKey('settings/provider');
     setAlert({ severity: "success", message: `${label} removed.` });
     setBusy("");
     refresh().catch(() => {});
@@ -1117,13 +1132,25 @@ export default function SettingsPage({ embedded = false }) {
                     inputProps={{ maxLength: 500 }}
                   />
                 )}
+                {isCloudflareForm && (
+                  <TextField
+                    label="Cloudflare account ID"
+                    value={form.accountId || ""}
+                    onChange={event => setForm(current => ({ ...current, accountId: event.target.value }))}
+                    placeholder="Workers & Pages account ID"
+                    helperText="From the Workers AI dashboard: dash.cloudflare.com → Workers AI → Use REST API. The API token below needs Workers AI Read and Edit permissions."
+                    inputProps={{ maxLength: 64, autoComplete: "off" }}
+                  />
+                )}
                 <TextField
                   label="API key"
                   type={showKey ? "text" : "password"}
                   value={form.apiKey}
                   onChange={event => setForm(current => ({ ...current, apiKey: event.target.value }))}
                   placeholder={savedProvider?.hasApiKey ? "Leave blank to keep your saved key" : "sk-…"}
-                  helperText={savedProvider?.hasApiKey ? `A key is saved (${savedProvider.apiKeyMasked}). Type a new one only to replace it.` : "Stored encrypted on the server (AES-256-GCM). Never saved in your browser."}
+                  helperText={form.providerType === "pollinations"
+                    ? "Use a Pollinations secret key (sk_…) from enter.pollinations.ai/keys. App keys (pk_) cannot authenticate generation. Stored encrypted on the server; never sent as a URL query parameter."
+                    : savedProvider?.hasApiKey ? `A key is saved (${savedProvider.apiKeyMasked}). Type a new one only to replace it.` : "Stored encrypted on the server (AES-256-GCM). Never saved in your browser."}
                   inputProps={{ maxLength: 4096, autoComplete: "off" }}
                   InputProps={{
                     endAdornment: (

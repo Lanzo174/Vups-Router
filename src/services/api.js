@@ -50,6 +50,12 @@ function ensureApiBaseURL() {
   }
 }
 
+export async function fetchServerHealth() {
+  ensureApiBaseURL();
+  const { data } = await apiClient.get("/health");
+  return data;
+}
+
 // ─── Authentication ─────────────────────────────────────────────────────────
 
 export async function signUp(payload) {
@@ -260,12 +266,16 @@ export async function createConversation({ handoff, title, messageId } = {}) {
 
 // A turn the device produced itself — a model that runs on this computer — is
 // stored in the conversation like any other turn, and only once.
-export async function appendConversationMessage(conversationId, { role, content, messageId } = {}) {
+export async function appendConversationMessage(conversationId, { role, content, messageId, status, errorCode, progress, images } = {}) {
   ensureApiBaseURL();
   const { data } = await apiClient.post(`/conversations/${conversationId}/messages`, {
     role,
     content,
-    ...(messageId ? { messageId } : {})
+    ...(messageId ? { messageId } : {}),
+    ...(status ? { status } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(Array.isArray(progress) && progress.length ? { progress } : {}),
+    ...(Array.isArray(images) && images.length ? { images } : {})
   });
   return data.message;
 }
@@ -377,6 +387,26 @@ export async function fetchPluginActivity(limit = 20) {
   ensureApiBaseURL();
   const { data } = await apiClient.get("/plugins/activity", { params: { limit } });
   return Array.isArray(data.activity) ? data.activity : [];
+}
+
+export async function searchWeb(query, { limit, providers, signal } = {}) {
+  ensureApiBaseURL();
+  const { data } = await apiClient.post(
+    "/search",
+    { query, type: "web", limit, providers },
+    signal ? { signal } : undefined
+  );
+  return data;
+}
+
+export async function searchImages(query, { limit, providers, signal } = {}) {
+  ensureApiBaseURL();
+  const { data } = await apiClient.post(
+    "/search",
+    { query, type: "images", limit, providers },
+    signal ? { signal } : undefined
+  );
+  return data;
 }
 
 export async function generateImage(prompt, signal) {

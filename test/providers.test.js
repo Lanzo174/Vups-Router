@@ -40,7 +40,7 @@ test("every provider entry carries the fields the settings UI renders", () => {
     assert.ok(entry.name && entry.name.length >= 2, `name missing for ${entry.id}`);
     assert.ok(CATEGORY_IDS.has(entry.category), `unknown category for ${entry.id}`);
     assert.ok(["hosted", "gateway", "local", "custom"].includes(entry.deployment), `deployment for ${entry.id}`);
-    assert.ok(["openai", "anthropic", "azure", "watsonx", "qoder", "other"].includes(entry.compatibility), `compatibility for ${entry.id}`);
+    assert.ok(["openai", "anthropic", "azure", "watsonx", "qoder", "cloudflare", "pollinations", "other"].includes(entry.compatibility), `compatibility for ${entry.id}`);
     assert.ok(["supported", "listed"].includes(entry.status), `status for ${entry.id}`);
     assert.ok(entry.note && entry.note.length > 20, `note too short for ${entry.id}`);
     assert.ok(entry.cost && entry.cost.length > 5, `cost missing for ${entry.id}`);
@@ -49,7 +49,7 @@ test("every provider entry carries the fields the settings UI renders", () => {
 
 test("supported entries only promise adapters that exist", () => {
   for (const entry of PROVIDERS.filter(item => item.status === "supported")) {
-    assert.ok(["openai", "anthropic", "azure", "watsonx", "qoder"].includes(entry.compatibility), `${entry.id} is marked supported but needs a different adapter`);
+    assert.ok(["openai", "anthropic", "azure", "watsonx", "qoder", "cloudflare", "pollinations"].includes(entry.compatibility), `${entry.id} is marked supported but needs a different adapter`);
   }
 });
 
@@ -57,7 +57,8 @@ test("previously pending providers now resolve to a working adapter", () => {
   const expected = {
     "vercel-ai-gateway": ["openai", "https://ai-gateway.vercel.sh/v1"],
     "huggingface": ["openai", "https://router.huggingface.co/v1"],
-    "cloudflare-workers-ai": ["openai", ""],
+    "cloudflare-workers-ai": ["cloudflare", "https://api.cloudflare.com/client/v4"],
+    "pollinations": ["pollinations", "https://gen.pollinations.ai/v1"],
     "amazon-bedrock": ["openai", "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"],
     "azure-ai-foundry": ["azure", ""],
     "ibm-watsonx": ["watsonx", "https://us-south.ml.cloud.ibm.com"],
@@ -176,7 +177,7 @@ test("provider model suggestions stay scoped to the provider that owns them", ()
     { id: "anthropic/claude-sonnet-4.5", name: "Claude Sonnet 4.5" }
   ]);
   const withSuggestions = PROVIDERS.filter(provider => provider.suggestedModels).map(provider => provider.id).sort();
-  assert.deepEqual(withSuggestions, ["agentrouter", "kilo-gateway"]);
+  assert.deepEqual(withSuggestions, ["agentrouter", "cloudflare-workers-ai", "kilo-gateway"]);
 });
 
 test("Google Gemini uses its documented OpenAI-compatible endpoint and discloses free-tier limits", () => {

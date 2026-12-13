@@ -390,7 +390,7 @@ test("an endless tool loop is stopped instead of running forever", async () => {
     }),
     error => error.code === "local_agent_step_limit"
   );
-  assert.equal(executed, 2);
+  assert.equal(executed, 1, "the identical consecutive call is answered from the verified result, not re-executed");
 });
 
 test("stop aborts before another native call is made", async () => {

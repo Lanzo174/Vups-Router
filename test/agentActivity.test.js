@@ -6,8 +6,10 @@ import {
   ACTIVITY_COLLAPSE_HOLD_MS,
   ACTIVITY_STATUS,
   activityFromArtifact,
+  activityRowFromProgress,
   applyActivityProgress,
   applyProgressRows,
+  displayPathsForRows,
   formatElapsed,
   mergeActivityFiles,
   progressEvent,
@@ -80,6 +82,71 @@ test("settling only touches rows that are still running", () => {
   assert.equal(settled[0].status, ACTIVITY_STATUS.FAILED);
   assert.equal(settled[0].endedAt, 20);
   assert.equal(settleActivity(settled, ACTIVITY_STATUS.CANCELLED, 30), settled);
+});
+
+test("a completed tool row settles the running row with the same call id (green tick)", () => {
+  const running = {
+    phase: "tool", tool: "read_file", callId: "call_1", status: "running",
+    path: "C:\\work\\README.md", message: "read_file C:\\work\\README.md", seq: 5, at: "2026-12-12T10:00:00.000Z"
+  };
+  const completed = { ...running, status: "completed", seq: 6, at: "2026-12-12T10:00:02.000Z" };
+  const rows = applyProgressRows([], [running]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, ACTIVITY_STATUS.RUNNING);
+  const settled = applyProgressRows(rows, [completed]);
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0].status, ACTIVITY_STATUS.COMPLETED);
+  assert.ok(settled[0].endedAt > settled[0].startedAt);
+  // A stale replayed running row never reopens a settled operation.
+  const replayed = applyProgressRows(settled, [running]);
+  assert.equal(replayed[0].status, ACTIVITY_STATUS.COMPLETED);
+});
+
+test("tool rows keep the operation name as label and the full path as filePath", () => {
+  const row = activityRowFromProgress({
+    phase: "tool", tool: "read_file", callId: "call_9", status: "running",
+    path: "C:\\Users\\Vishnu\\Documents\\VupsRouter\\Files\\vups-agent-test\\README.md",
+    message: "read_file C:\\Users\\Vishnu\\Documents\\VupsRouter\\Files\\vups-agent-test\\README.md"
+  }, { runId: "r" });
+  assert.equal(row.label, "read_file");
+  assert.equal(row.filePath, "C:\\Users\\Vishnu\\Documents\\VupsRouter\\Files\\vups-agent-test\\README.md");
+});
+
+test("display paths show the full path once per file, then a concise name", () => {
+  const base = "C:\\Users\\Vishnu\\Documents\\VupsRouter\\Files\\vups-agent-test";
+  const row = (id, filePath) => ({ id, filePath });
+  const rows = [
+    row("a", `${base}\\README.md`),
+    row("b", `${base}\\README.md`),
+    row("c", `${base}\\tasks\\test-plan.md`),
+    row("d", `${base}\\tasks\\test-plan.md`),
+    row("e", "C:\\other\\README.md")
+  ];
+  const displayed = displayPathsForRows(rows);
+  assert.deepEqual(displayed, [
+    `${base}\\README.md`,
+    "README.md",
+    `${base}\\tasks\\test-plan.md`,
+    "test-plan.md",
+    "C:\\other\\README.md"
+  ]);
+  const ambiguous = displayPathsForRows([
+    row("a", "C:\\one\\docs\\README.md"),
+    row("b", "C:\\two\\docs\\README.md"),
+    row("c", "C:\\two\\docs\\README.md")
+  ]);
+  assert.equal(ambiguous[0], "C:\\one\\docs\\README.md");
+  assert.equal(ambiguous[1], "C:\\two\\docs\\README.md");
+  assert.equal(ambiguous[2], "docs\\README.md");
+});
+
+test("a restored completed turn settles its stored running rows instead of spinning forever", () => {
+  const source = read("src/ChatPage.jsx");
+  const start = source.indexOf("function storedActivity(message)");
+  assert.ok(start > 0);
+  const body = source.slice(start, source.indexOf("\nfunction toLocalMessage", start));
+  assert.match(body, /settleActivity\(rows, settledStatus\)/);
+  assert.match(body, /ACTIVITY_STATUS\.COMPLETED/);
 });
 
 test("restored artifacts contribute real file rows without duplicates", () => {
@@ -181,14 +248,14 @@ test("a continuation starts a new run while old rows remain settled", () => {
 
 test("the activity timeline uses real events, accessible controls, and no fake rows", () => {
   const agent = read("src/components/AgentActivity.jsx");
+  const thoughtLine = read("src/components/reactbits/ThoughtLine.jsx");
   assert.match(agent, /mergeActivityFiles\(events, files\)/);
-  assert.match(agent, /aria-expanded=\{open\}/);
-  assert.match(agent, /aria-controls=\{panelId\}/);
-  assert.match(agent, /inert=\{open \? undefined : true\}/);
-  assert.match(agent, /aria-hidden=\{open \? undefined : "true"\}/);
-  assert.doesNotMatch(agent, /hidden=\{!open\}/, "display:none would skip the collapse animation");
-  assert.match(agent, /role="status"/);
-  assert.match(agent, /formatElapsed/);
+  // ThoughtLine owns the accessible toggle, status announcements and fold;
+  // AgentActivity supplies only real event rows as its steps.
+  assert.match(agent, /steps=\{stepTexts\}/);
+  assert.match(thoughtLine, /aria-expanded=\{toggle \? open : undefined\}/);
+  assert.match(thoughtLine, /role="status"/);
+  assert.doesNotMatch(agent, /vr-activity__list|vr-activity__head/);
   assert.doesNotMatch(agent, /chain of thought|tool_calls|internal prompt/i);
 });
 
@@ -232,33 +299,27 @@ test("a settled turn folds its steps, a failure keeps them open", () => {
 });
 
 test("the fold animates height and opacity instead of toggling display", () => {
-  const agent = read("src/components/AgentActivity.jsx");
-  const css = read("src/components/AgentActivity.css");
-  assert.match(agent, /className="vr-activity__trace" data-open=\{open \? "" : undefined\}/);
-  assert.match(agent, /className="vr-activity__fold"/);
+  const css = read("src/components/reactbits/ThoughtLine.css");
+  // ThoughtLine's own trace fold: grid-rows animation, no display toggling.
   assert.match(
     css,
-    /\.vr-activity__trace\s*\{[^}]*grid-template-rows:\s*0fr[^}]*transition:\s*grid-template-rows 250ms ease/s
+    /\.thought-line__trace\s*\{[^}]*grid-template-rows:\s*0fr[^}]*transition:\s*grid-template-rows/s
   );
-  assert.match(css, /\.vr-activity__trace\[data-open\]\s*\{[^}]*grid-template-rows:\s*1fr/s);
-  assert.match(css, /\.vr-activity__fold\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*hidden/s);
-  assert.match(css, /\.vr-activity__panel\s*\{[^}]*opacity:\s*0[^}]*transition:\s*opacity 250ms ease/s);
-  assert.match(
-    css,
-    /\.vr-activity__trace\[data-open\] \.vr-activity__panel\s*\{[^}]*opacity:\s*1/s
-  );
-  assert.doesNotMatch(css, /\.vr-activity__panel\[hidden\]/);
+  assert.match(css, /\.thought-line__trace\[data-open\]\s*\{[^}]*grid-template-rows:\s*1fr/s);
+  assert.match(css, /\.thought-line__fold\s*\{[^}]*min-height:\s*0/s);
   const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/)?.[1] || "";
-  assert.match(reduced, /\.vr-activity__trace,[\s\S]*?transition:\s*none/);
+  assert.match(reduced, /\.thought-line__text/);
 });
 
 test("the whole header row toggles the timeline", () => {
   const agent = read("src/components/AgentActivity.jsx");
-  const css = read("src/components/AgentActivity.css");
-  assert.match(agent, /className="vr-activity__head"[\s\S]*?aria-expanded=\{open\}/);
-  assert.match(agent, /const toggle = \(\) => \{\s*setUserToggled\(true\);\s*setOpen\(value => !value\);/);
-  assert.match(css, /\.vr-activity__head\s*\{[^}]*cursor:\s*pointer/s);
-  assert.doesNotMatch(css, /\.vr-activity__toggle/);
+  const thoughtLine = read("src/components/reactbits/ThoughtLine.jsx");
+  // The ThoughtLine head button is the toggle (AgentActivity renders no
+  // header button of its own anymore).
+  assert.match(thoughtLine, /className="thought-line__head"/);
+  assert.match(thoughtLine, /aria-expanded=\{toggle \? open : undefined\}/);
+  assert.match(thoughtLine, /onClick=\{\(\) => \{\s*if \(toggle\) setOpen\(v => !v\);/);
+  assert.doesNotMatch(agent, /vr-activity__head/);
 });
 
 test("chat forwards real activity into the assistant turn that produced it", () => {

@@ -216,31 +216,36 @@ test("the thinking loader exists only while the turn is active", async () => {
       endedAt: null
     }
   ];
+  // ThoughtLine replaced the pixel-grid loader: while active it carries the
+  // working state (data-working) and the "Thinking…" label; settled turns
+  // show the Thought-for/Failed/Stopped states with the same single line.
   const live = render(
     React.createElement(AgentActivity, { events, active: true, status: "streaming" })
   );
-  assert.equal(
-    live.querySelectorAll(".vr-activity__loader").length,
-    1,
-    "one thinking animation for the active request"
-  );
-  assert.match(live.querySelector(".vr-activity__loader").className, /vr-pixel/);
+  assert.equal(live.querySelectorAll(".vr-activity__loader").length, 0, "no old pixel loader");
+  const liveThought = live.querySelector(".thought-line");
+  assert.ok(liveThought, "ThoughtLine renders while active");
+  assert.ok(liveThought.hasAttribute("data-working"), "working state is marked");
+  assert.match(liveThought.textContent, /Thinking…/);
 
   const settled = render(
     React.createElement(AgentActivity, { events, active: false, status: "completed" })
   );
   assert.equal(settled.querySelectorAll(".vr-activity__loader").length, 0);
+  assert.equal(settled.querySelector(".thought-line")?.hasAttribute("data-working"), false);
   assert.match(settled.textContent, /Generating response|Thought for|Done thinking/);
 
   const failed = render(
     React.createElement(AgentActivity, { events, active: false, status: "failed" })
   );
   assert.equal(failed.querySelectorAll(".vr-activity__loader").length, 0);
+  assert.match(failed.textContent, /Failed/);
 
   const stopped = render(
     React.createElement(AgentActivity, { events, active: false, status: "cancelled" })
   );
   assert.equal(stopped.querySelectorAll(".vr-activity__loader").length, 0);
+  assert.match(stopped.textContent, /Stopped/);
 
   const empty = render(React.createElement(AgentActivity, { events: [], active: false }));
   assert.equal(empty.textContent, "", "a finished turn with no steps leaves no indicator behind");
@@ -273,8 +278,8 @@ test("the chat wires one pixel-grid marker to the single real streaming turn", (
   const page = read("src/ChatPage.jsx");
   const agent = read("src/components/AgentActivity.jsx");
 
-  assert.match(agent, /import LoadingState from "\.\/LoadingState\.jsx";/);
-  assert.match(agent, /\{active \? <LoadingState className="vr-activity__loader" \/> : null\}/);
+  assert.doesNotMatch(agent, /LoadingState/, "the pixel-grid loader is gone from chat activity");
+  assert.match(agent, /<ThoughtLine/);
   // AgentActivity is rendered once per assistant turn and only the current turn
   // receives isStreaming, so a request can never stack two thinking animations.
   assert.equal((page.match(/<AgentActivity/g) || []).length, 1);

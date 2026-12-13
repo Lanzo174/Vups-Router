@@ -116,6 +116,40 @@ export async function cancelTask(taskId) {
   return data.task;
 }
 
+export const MAX_TOOL_RESULT_CHARS = 20000;
+
+/**
+ * Report one desktop tool operation's result to the waiting worker.
+ *
+ * Only the operation id, the bounded serialized result, the success flag and
+ * an optional truthful code travel here — never arguments, and never a claim
+ * the native executor did not make. A duplicate report is a success with
+ * `duplicate: true`: the first result already landed.
+ */
+export async function postTaskToolResult(taskId, { operationId, result = "", ok = false, code = "" } = {}) {
+  const id = String(operationId || "");
+  if (!id) {
+    throw Object.assign(new Error("A tool result needs an operation id."), { code: "invalid_tool_result" });
+  }
+  const text = typeof result === "string" ? result : JSON.stringify(result ?? "");
+  if (text.length > MAX_TOOL_RESULT_CHARS) {
+    throw Object.assign(
+      new Error("The tool result is larger than the task record can store."),
+      { code: "tool_result_too_large" }
+    );
+  }
+  const { data } = await apiClient.post(
+    `/tasks/${encodeURIComponent(taskId)}/tool-results`,
+    {
+      operationId: id,
+      result: text,
+      ok: ok === true,
+      ...(code ? { code: String(code).slice(0, 60) } : {})
+    }
+  );
+  return { task: data.task || null, duplicate: data.duplicate === true };
+}
+
 export async function resumeTask(taskId) {
   const { data } = await apiClient.post(`/tasks/${encodeURIComponent(taskId)}/resume`, {});
   return data.task;

@@ -307,13 +307,15 @@ test("the server has no model-count limit on the selection", () => {
   assert.match(serverRoutes, /selection_too_large/);
 });
 
-test("a run still tries a bounded number of models, so the fallback depth is unchanged", () => {
+test("a run tries every eligible model sequentially, with no artificial depth cap", () => {
   assert.equal(COMBO_MAX_WORKING_MODELS, 32);
   assert.match(serverConfig, /export const COMBO_MAX_WORKING_MODELS = 32;/);
   assert.match(serverConfig, /maxWorkingModels: \{ min: 1, max: COMBO_MAX_WORKING_MODELS \}/);
   assert.match(serverConfig, /min: 1, max: COMBO_MAX_WORKING_MODELS \}/, "the stored setting keeps its own bound");
-  assert.match(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
-  assert.ok(!/COMBO_MAX_SELECTED_MODELS/.test(serverOrchestrator), "the run depth no longer follows the selection size");
+  // The setting no longer caps the fallback chain: sequential failover
+  // iterates every eligible configured model.
+  assert.doesNotMatch(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
+  assert.ok(!/COMBO_MAX_SELECTED_MODELS/.test(serverOrchestrator), "the run depth no longer follows the selection limit");
 });
 
 test("the settings screen still offers the same run depth", () => {

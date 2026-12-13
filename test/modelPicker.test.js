@@ -363,6 +363,26 @@ test("Vups v3 Galax is the built-in free default above user keys", () => {
   assert.deepEqual(chatReference(vups), { model: VUPS_MODEL_ID, vups: true });
 });
 
+test("an unconfigured Vups surface is omitted so the fallback stays on configured models", () => {
+  const catalog = buildCatalog({
+    models: [savedModel("cfg-a", "deepseek-chat")],
+    shared: sharedStatus([sharedModel("gemma3:4b")]),
+    vups: false
+  });
+  assert.ok(!catalog.some((row) => row.vups));
+  assert.equal(fallbackRow(catalog).shared, true);
+  assert.equal(fallbackRow(catalog).model, "gemma3:4b");
+});
+
+test("a stale Vups selection does not resolve once the Vups surface is unavailable", () => {
+  const catalog = buildCatalog({
+    models: [savedModel("cfg-a", "deepseek-chat")],
+    shared: sharedStatus([sharedModel("gemma3:4b")]),
+    vups: false
+  });
+  assert.equal(resolveSelection(catalog, { kind: "vups", model: VUPS_MODEL_ID }), null);
+});
+
 test("Vups selection storage is versioned and preserves explicit non-default choices", () => {
   const storage = fakeStorage();
   assert.equal(loadStoredSelection(storage), null, "a new visitor gets the Vups fallback, not a written key");

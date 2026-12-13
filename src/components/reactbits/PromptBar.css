@@ -1512,6 +1512,14 @@ button.prompt-bar__attach-main {
   color: var(--pb-bg);
 }
 
+/* While generating, the same button becomes the square Stop control: dark
+   neutral surface, glyph morphed to a filled square by SendGlyph. */
+.prompt-bar[data-busy] .prompt-bar__send {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
 .prompt-bar__send[data-pressed] {
   transform: scale(var(--pb-press));
 }

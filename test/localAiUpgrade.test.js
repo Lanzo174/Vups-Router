@@ -787,6 +787,33 @@ test("a refused cloud send in a Local Chat keeps the user's typed text", () => {
   assert.ok(gate.includes("None of the selected local models is installed right now"));
 });
 
+test("picking a cloud model inside a Local Chat starts a new chat instead of stranding the selection", () => {
+  // Reproduced live: the picker showed Vups Combo AI over a Local Chat, and
+  // every send was refused. The pick itself is the user's intent to switch
+  // families, so it leaves the Local Chat and starts the new cloud chat.
+  const start = chatPageSource.indexOf("function changeModel(row)");
+  assert.ok(start > 0);
+  const end = chatPageSource.indexOf("\n  // The selector only moves", start);
+  assert.ok(end > start);
+  const changeModel = chatPageSource.slice(start, end);
+  assert.match(changeModel, /isLocalChat\(activeConvId\) \|\| isNativeLocalChatId\(activeConvId\)/);
+  assert.match(changeModel, /syncTaskParam\(null\)/);
+  assert.match(changeModel, /resetConversation\(\)/);
+  assert.match(changeModel, /saveStoredSelection\(next\)/);
+});
+
+test("opening a Local Chat aligns the selection to a local model without overwriting the stored cloud choice", () => {
+  assert.match(chatPageSource, /chatFamilyRef/);
+  assert.match(
+    chatPageSource,
+    /family === "local" && current && !current\.local[\s\S]{0,300}?setSelection\(selectionFromRow\(localChoice\)\)/
+  );
+  assert.match(
+    chatPageSource,
+    /family === "cloud" && current\?\.local[\s\S]{0,300}?loadStoredSelection\(\)/
+  );
+});
+
 test("Local Chats stay on the device path and cloud models cannot answer inside one", () => {
   assert.match(chatPageSource, /This is a Local Chat\./);
   assert.match(chatPageSource, /if \(selectedRow\?\.local\) \{[\s\S]*?runLocalAgent\(\{/);

@@ -147,6 +147,7 @@ export async function runLocalCombo({
               messages: stageMessages,
               task: trimmedTask,
               signal,
+              priorToolSteps: stage.priorToolSteps || [],
               onChunk,
               onDiscard: () => {
                 streamed = "";
@@ -202,7 +203,11 @@ export async function runLocalCombo({
         stages.splice(index + 1, 0, {
           ...stage,
           model: fallback,
-          detail: `Fallback ${stageRoleLabel(stage.role)} model`
+          detail: `Fallback ${stageRoleLabel(stage.role)} model`,
+          // Tool steps the failed stage already completed travel with the
+          // replacement, so its agent sees their results instead of repeating
+          // the same native operations.
+          priorToolSteps: Array.isArray(error?.steps) ? error.steps : []
         });
         onEvent({
           type: "stage-fallback",

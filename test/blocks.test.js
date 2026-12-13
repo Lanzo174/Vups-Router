@@ -414,7 +414,11 @@ test("the composer keeps solid surfaces and crisp focus", () => {
   assert.match(blocksCss, /\.vr-prompt-bar \.prompt-bar__field\s*\{[^}]*box-shadow:\s*none/);
   assert.match(
     blocksCss,
-    /\.vr-prompt-bar \.prompt-bar__field:focus-within\s*\{[^}]*outline:\s*1px solid var\(--blocks-accent\)/
+    /\.vr-prompt-bar \.prompt-bar__field\s*\{[^}]*border:\s*1px solid #2E2B28/
+  );
+  assert.match(
+    blocksCss,
+    /\.vr-prompt-bar \.prompt-bar__field:focus-within\s*\{[^}]*border-color:\s*#2E2B28[^}]*outline:\s*none/
   );
   assert.match(
     blocksCss,

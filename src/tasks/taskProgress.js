@@ -1,4 +1,5 @@
 import { isTerminalTaskState } from "../services/taskApi.js";
+import { userProgressLabel } from "../chat/activity.js";
 
 /**
  * Progress for a durable task, built only from what the server persisted.
@@ -157,6 +158,11 @@ function currentStepLine(task) {
 }
 
 function stepText(event) {
+  // The stored event keeps the raw diagnostic message; the summary line
+  // shows the same concise wording the in-chat activity rows use.
+  const mapped = userProgressLabel(event || {});
+  if (mapped?.skip) return "";
+  if (mapped?.label) return mapped.label;
   const message = String(event?.message || "").trim();
   if (message) return message;
   const tool = String(event?.tool || "").trim();

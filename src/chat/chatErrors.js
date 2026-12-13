@@ -117,6 +117,19 @@ function providerSaid(error) {
   return (match?.[1] || "").trim().slice(0, 300);
 }
 
+// A server sentence is evidence only when it reads like a user-facing
+// explanation. Internal diagnostics, credentials and the proxy's bare
+// fallback ("did not include details. Check the API key...") are never
+// echoed: they leak internals and send the user to the wrong fix.
+const INTERNAL_DETAIL_PATTERN =
+  /stack trace|traceback|provider exploded|\bsecret\b|request id|req-\d+|internal (?:server )?error|database|mongodb|password|api[_ -]?key|sk-[A-Za-z0-9]|bearer\s+\S+|exception|did not include details|check the api key|\bat\s+\S+\s*\(.*:\d+:\d+\)/i;
+
+function safeServerSentence(error) {
+  const raw = String(error?.message || "").trim();
+  if (!raw || /^request failed with status code\s+\d+/i.test(raw) || INTERNAL_DETAIL_PATTERN.test(raw)) return "";
+  return raw.slice(0, 300);
+}
+
 // Qoder Cloud Agents keeps the conversation on its own side, so its failures
 // name a session, a scope or a workspace object rather than a model. These codes
 // are only ever produced by that adapter, and the backend's own sentence for
@@ -467,6 +480,30 @@ export function presentChatError(error, { modelLabel = "", now = new Date() } = 
     title = "The provider refused this request";
     message = providerSaid(error);
     retry = false;
+  } else if (category === "unknown_error" && safeServerSentence(error)) {
+    // A server response with its own sentence is evidence too: show it (and
+    // keep Retry available, since a resumed turn is exactly how a transient
+    // round failure recovers) instead of the generic apology that hides
+    // which model actually failed and why.
+    title = "The model request failed";
+    message = safeServerSentence(error);
+  } else if (category === "unknown_error" && typeof error?.status === "number") {
+    // The server's sentence was internal or a bare proxy fallback, so it
+    // cannot be shown. Answer from the HTTP status alone: still specific
+    // about what went wrong, without internals or wrong-fix guidance.
+    title = "Request failed";
+    if (error.status === 400) {
+      message = "The provider rejected this request. Check the model settings or choose another model.";
+      retry = false;
+    } else if (error.status === 404) {
+      message = "The requested service was not found. Try again or switch models.";
+    } else if (error.status === 409) {
+      message = "The request is still in progress. Wait a moment and try again.";
+    } else if (error.status >= 500) {
+      message = "The model service did not respond successfully. Retry or switch models.";
+    } else {
+      message = "The request failed. Please try again.";
+    }
   }
 
   return {

@@ -375,9 +375,12 @@ test("a cancellation is reported from the fields that recorded it", () => {
 
 test("every turn control acts on the task that shows it, by that task's own id", () => {
   assert.match(panelSource, /const taskId = String\(task\.taskId \|\| view\?\.taskId \|\| ""\)/);
-  assert.match(panelSource, /onClick=\{\(\) => onCancel\(taskId\)\}/);
+  // Stop and Re-read no longer render in the activity panel: cancellation
+  // lives on the composer's square Stop button, and refresh is automatic.
+  // The panel keeps only Resume, still addressed by this task's own id.
   assert.match(panelSource, /onClick=\{\(\) => onResume\(taskId\)\}/);
-  assert.match(panelSource, /onClick=\{\(\) => onRefresh\(taskId\)\}/);
+  assert.doesNotMatch(panelSource, /onClick=\{\(\) => onCancel\(taskId\)\}/);
+  assert.doesNotMatch(panelSource, /onClick=\{\(\) => onRefresh\(taskId\)\}/);
   assert.match(chatSource, /async function actOnTaskTurn\(taskId, action, request\)/);
   assert.match(chatSource, /await request\(taskId\)/);
   assert.match(chatSource, /onCancel=\{id => actOnTaskTurn\(id, "cancel", cancelTaskRun\)\}/);
@@ -388,9 +391,8 @@ test("every turn control acts on the task that shows it, by that task's own id",
 
 test("the turn only offers actions the retained helper says the server accepts", () => {
   assert.match(panelSource, /const actions = taskActionsFor\(task\)/);
-  for (const action of ["cancel", "resume", "refresh"]) {
-    assert.match(panelSource, new RegExp(`actions\\.${action} \\? \\(\\s*<button`));
-  }
+  assert.match(panelSource, /actions\.resume \? \(\s*<button/);
+  assert.doesNotMatch(panelSource, /actions\.cancel \?|actions\.refresh \?/, "Stop/Re-read are not rendered in the activity panel");
 });
 
 test("the panel draws a tracker-owned view and holds no task data of its own", () => {
@@ -404,7 +406,7 @@ test("the panel draws a tracker-owned view and holds no task data of its own", (
   assert.doesNotMatch(panelSource, /mock|dummy|lorem|sampleTask|placeholderProgress|fake/i);
   assert.doesNotMatch(panelSource, /setTimeout|setInterval|Math\.random/);
   assert.doesNotMatch(panelSource, /%\s*\}?\s*complete|progress\w*\s*=\s*\d/i, "no percentage the server never wrote");
-  assert.match(panelSource, /\{view\.offline \?/, "a run kept from a failed read is labelled as one");
+  assert.doesNotMatch(panelSource, /view\.offline/, "no status line beside ThoughtLine");
 });
 
 test("pending actions lock the turn controls and identify the busy action", () => {
@@ -413,13 +415,11 @@ test("pending actions lock the turn controls and identify the busy action", () =
   assert.match(chatSource, /taskActionRef\.current = token;\s*setTaskActionPending\(token\)/);
   assert.match(panelSource, /const busy = token => pending === `\$\{taskId\}:\$\{token\}`/);
   assert.match(panelSource, /disabled=\{Boolean\(pending\)\}/);
-  assert.match(panelSource, /aria-busy=\{busy\("cancel"\)\}/);
   assert.match(panelSource, /aria-busy=\{busy\("resume"\)\}/);
-  assert.match(panelSource, /aria-busy=\{busy\("refresh"\)\}/);
-  // Sending an answer must not race another pending action.
-  assert.match(panelSource, /const locked = Boolean\(pending\)/);
-  assert.match(panelSource, /if \(locked\) return;/);
-  assert.match(panelSource, /disabled=\{locked \|\| !draft\.trim\(\)\}/);
+  // Sending an answer must not race another pending action: the HITL box
+  // disables submit while submitting and guards duplicate submission.
+  assert.match(chatSource, /await answerTaskTurn\(durableHitl\.taskId, durableHitl\.clarificationId, text\)/);
+  assert.match(read("../src/components/HitlQuestionBox.jsx"), /submittedRef\.current = true/);
 });
 
 test("a refused action shows the backend's own sentence in its turn", () => {
@@ -445,29 +445,26 @@ test("the turn has no controls without a task id from its tracker view", () => {
 // ---------------------------------------------------------- clarification form
 
 test("the answer card exists only because the server's record says a question waits", () => {
-  // The question is a field the backend wrote, never a line the panel composes.
-  assert.match(panelSource, /<TaskClarification[\s\S]{0,120}clarification=\{asked\}/);
-  assert.match(panelSource, /const asked = actions\.answer \? taskClarificationFor\(task\) : null/);
-  assert.match(panelSource, /function TaskClarification\(\{ taskId, clarification, pending, onAnswer \}\)/);
-  assert.match(panelSource, /\{clarification\.question\}/);
-  // Without a question there is no card, no form and no submit control.
-  assert.match(panelSource, /asked \? \(\s*<TaskClarification/);
-  assert.doesNotMatch(panelSource, /question \|\| "Please provide more information/);
+  // The question is a field the backend wrote, never a line the UI composes.
+  // It now renders in the bottom HITL box (ChatPage), not in the task panel.
+  assert.doesNotMatch(panelSource, /TaskClarification/);
+  assert.match(chatSource, /const clarification = taskClarificationFor\(task\)/);
+  assert.match(chatSource, /<HitlQuestionBox/);
+  assert.match(chatSource, /questions: \[\{\s*question: durableHitl\.question/);
+  assert.doesNotMatch(chatSource, /question \|\| "Please provide more information/);
 });
 
 test("an answer is sent to the question it answers, and a refusal keeps what was typed", () => {
   // The clarification id travels with the text, so an answer cannot land on a
   // question the reader never saw.
-  assert.match(panelSource, /await onAnswer\(taskId, clarification\.clarificationId, draft\)/);
+  assert.match(chatSource, /await answerTaskTurn\(durableHitl\.taskId, durableHitl\.clarificationId, text\)/);
   assert.match(chatSource, /answerTaskTurn[\s\S]{0,80}\(taskId, clarificationId, text\)/);
   assert.match(chatSource, /actOnTaskTurn\(taskId, "answer", async id =>/);
   assert.match(chatSource, /return await answerTaskRun\(id, clarificationId, text\)/);
-  assert.match(chatSource, /onAnswer=\{answerTaskTurn\}/);
-  // The draft clears only on the server's acceptance.
-  assert.match(panelSource, /const accepted = await onAnswer/);
-  assert.match(panelSource, /if \(accepted\) setDraft\(""\)/);
-  assert.doesNotMatch(panelSource, /setDraft\(""\)[\s\S]{0,40}await onAnswer/);
-  assert.match(panelSource, /maxLength=\{MAX_CLARIFICATION_ANSWER_CHARS\}/);
+  // A refused durable answer keeps the box (and its typed text) in place.
+  assert.match(chatSource, /Could not send that answer\. The question is still open\./);
+  assert.match(read("../src/components/HitlQuestionBox.jsx"), /maxLength=\{1000\}/);
+  assert.match(read("../src/components/HitlQuestionBox.jsx"), /submittedRef\.current = true/);
 });
 
 test("a stale answer is settled by re-reading the record, not by guessing a new state", () => {

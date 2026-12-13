@@ -175,7 +175,7 @@ export function interruptTurn(messages, id, { content, messageId, artifact } = {
   });
 }
 
-export function failTurn(messages, id, { error, content, messageId, artifact } = {}) {
+export function failTurn(messages, id, { error, content, messageId, artifact, toolSteps } = {}) {
   return mapTurn(messages, id, (message) => {
     if (LOCKED_STATUSES.has(message.status)) return message;
     return {
@@ -184,6 +184,9 @@ export function failTurn(messages, id, { error, content, messageId, artifact } =
       content: longerContent(message.content, content),
       ...(messageId ? { messageId } : {}),
       ...(artifact ? { artifact } : {}),
+      // Completed local work stays attached to the failed turn so Retry can
+      // resume from it instead of repeating operations that already ran.
+      ...(Array.isArray(toolSteps) && toolSteps.length > 0 ? { toolSteps } : {}),
       activity: settleActivity(message.activity, ACTIVITY_STATUS.FAILED),
       completedAt: Date.now(),
       truncated: null,

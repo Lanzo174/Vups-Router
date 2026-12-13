@@ -71,6 +71,8 @@ export function progressFilePath(message) {
 }
 
 export function progressLabel(phase, message = "") {
+  const mapped = userProgressLabel({ phase, message });
+  if (mapped?.label) return mapped.label;
   if (PHASE_LABELS[phase]) return PHASE_LABELS[phase];
   if (phase === "generating_file") {
     const path = progressFilePath(message);
@@ -78,6 +80,91 @@ export function progressLabel(phase, message = "") {
     return name ? `Writing ${name}` : "Writing files";
   }
   return cleanProgress(message).replace(/Generating your code.*$/i, "Generating code").slice(0, 80) || "Generating response";
+}
+
+/**
+ * The user-facing wording for one internal progress event. The stored event
+ * (backend log, task record) keeps the raw message and codes for diagnosis;
+ * what reaches the transcript is one concise line per meaningful transition:
+ * model selection and per-candidate quota failures collapse into a single
+ * fallback row, round chatter ("X answered in 22s") is dropped, and tool
+ * calls read as the action the user asked for instead of tool names.
+ * Returns null for rows that should not be shown at all.
+ */
+export function userProgressLabel(event = {}) {
+  const message = cleanProgress(event.message);
+  const phase = String(event.phase || "");
+  if (/preparing the conversation|preparing.*model selection|asking the model/i.test(message)) {
+    return { label: "Understanding your request…", key: "user:understanding" };
+  }
+  if (
+    /trying \d+ models|exhausted its quota|exhausted its credits|switching to .*model|quota_exhausted/i.test(message) ||
+    (String(event.code || "") === "quota_exhausted" && phase === "provider")
+  ) {
+    return { label: "AI model unavailable. Trying another configured model…", key: "user:model-fallback" };
+  }
+  if (/checking the answer and saving/i.test(message)) {
+    return { label: "Verifying the results…", key: "user:verifying" };
+  }
+  if (phase === "provider" && /answered|agent completed/i.test(message)) return { skip: true };
+  if (phase === "tool") {
+    const tool = String(event.tool || "").trim();
+    const remainder = tool && message.startsWith(`${tool} `)
+      ? cleanProgress(message.slice(tool.length + 1))
+      : "";
+    // The remainder of a settled row is a status word ("completed"), never
+    // the subject. The subject is the target the row actually carries.
+    const subjectText = cleanProgress(event.path) || cleanProgress(event.query) ||
+      (/^(completed|failed|running|cancelled)\b/i.test(remainder) ? "" : remainder);
+    const subject = subjectText && !/\s{2,}/.test(subjectText) ? subjectText.split(/[\\/]/).pop() : "";
+    switch (tool) {
+      case "launch_app":
+      case "launch_application":
+      case "open_application":
+      case "open_terminal":
+        return { label: subject ? `Opening ${subject}…` : "Opening the app…" };
+      case "open_url":
+        return { label: subject ? `Opening ${subject}…` : "Opening the page…" };
+      case "capture_screen":
+        return { label: "Capturing the screenshot…" };
+      case "web_search":
+        return { label: `Searching for ${subject || "information"}…` };
+      case "search_images":
+        return { label: subject ? `Searching for ${subject} images…` : "Searching for images…" };
+      case "generate_image":
+        return { label: "Generating your image…" };
+      case "focus_window":
+      case "switch_application":
+        return { label: subject ? `Switching to ${subject}…` : "Switching to the window…" };
+      case "list_open_windows":
+      case "list_windows":
+      case "inspect_window":
+      case "inspect_accessibility_tree":
+      case "get_active_window":
+      case "get_application_status":
+      case "list_monitors":
+        return { label: "Looking at the screen…" };
+      case "mouse_click":
+      case "mouse_double_click":
+      case "mouse_move":
+      case "mouse_drag":
+      case "mouse_scroll":
+      case "mouse_down":
+      case "mouse_up":
+      case "keyboard_type":
+      case "keyboard_press":
+      case "keyboard_hotkey":
+      case "keyboard_shortcuts":
+      case "keyboard_down":
+      case "keyboard_up":
+      case "ui_automation_invoke":
+      case "ui_automation_set_text":
+        return { label: "Using the app…" };
+      default:
+        return null;
+    }
+  }
+  return null;
 }
 
 function eventKey(phase, path, label) {
@@ -180,19 +267,33 @@ export function activityRowFromProgress(event, { runId = "run", at = null } = {}
   if (!event || typeof event !== "object") return null;
   const message = cleanProgress(event.message);
   if (!message) return null;
+  // Internal round chatter and per-candidate fallback noise never become
+  // rows; the phases that remain collapse onto one row each (see
+  // userProgressLabel). The raw event stays in the stored task log.
+  const mapped = userProgressLabel(event);
+  if (mapped?.skip) return null;
   const status = PROGRESS_STATUSES.has(event.status)
     ? event.status
     : ACTIVITY_STATUS.COMPLETED;
   const stamp = Number.isFinite(Date.parse(event.at)) ? Date.parse(event.at) : at;
   const running = status === ACTIVITY_STATUS.RUNNING;
+  // Tool rows arrive as "{tool} {path}": the operation name is the label and
+  // the path travels separately, so the display can show it once per file.
+  const toolName = String(event.tool || "").trim();
+  const messageRemainder = toolName && message.startsWith(`${toolName} `)
+    ? message.slice(toolName.length + 1)
+    : "";
+  const labelFromMessage = cleanProgress(event.label).slice(0, 80)
+    || (messageRemainder && /[\\/]/.test(messageRemainder) ? toolName : message.slice(0, 80));
+  const isFallbackRow = mapped?.key === "user:model-fallback";
   return {
-    id: progressRowKey(event, runId),
+    id: mapped?.key ? `${runId}:k:${mapped.key}` : progressRowKey(event, runId),
     seq: Number.isFinite(event.seq) ? event.seq : null,
     phase: String(event.phase || "progress"),
     // The app owns the wording of a local operation ("Writing a local file");
     // the server's machine sentence stays the fallback for everything else.
-    label: cleanProgress(event.label).slice(0, 80) || message.slice(0, 80),
-    summary: status === ACTIVITY_STATUS.FAILED && event.code ? `Failed: ${cleanProgress(event.code)}` : "",
+    label: mapped?.label || labelFromMessage,
+    summary: !isFallbackRow && status === ACTIVITY_STATUS.FAILED && event.code ? `Failed: ${cleanProgress(event.code)}` : "",
     status,
     startedAt: stamp,
     endedAt: running ? null : stamp,
@@ -295,6 +396,48 @@ export function mergeActivityFiles(events = [], files = []) {
   const known = new Set(list.map(event => event?.filePath).filter(Boolean));
   const extras = activityFromArtifact(files).filter(event => !known.has(event.filePath));
   return extras.length > 0 ? [...list, ...extras] : list;
+}
+
+/**
+ * Canonical identity for display dedupe: Windows paths compare equal across
+ * case and separator style, so `C:\Work\README.md` and `c:/work/readme.md`
+ * are the same file for display purposes (never for execution).
+ */
+export function canonicalPathKey(value) {
+  return String(value || "")
+    .replace(/\//g, "\\")
+    .replace(/\\+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * The path text each row should show: the full path the first time a file is
+ * touched in this list, then a concise name. A later file that merely shares
+ * a basename keeps enough parent context to stay distinguishable.
+ */
+export function displayPathsForRows(rows = []) {
+  const seen = new Set();
+  const basenames = new Map();
+  return (Array.isArray(rows) ? rows : []).map(row => {
+    const filePath = String(row?.filePath || "");
+    if (!filePath) return "";
+    const canonical = canonicalPathKey(filePath);
+    const parts = filePath.replace(/\//g, "\\").split("\\").filter(Boolean);
+    const base = parts[parts.length - 1] || filePath;
+    const baseKey = base.toLowerCase();
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      if (!basenames.has(baseKey)) basenames.set(baseKey, new Set());
+      basenames.get(baseKey).add(canonical);
+      return filePath;
+    }
+    const distinct = basenames.get(baseKey);
+    if (distinct && distinct.size > 1) {
+      const parent = parts[parts.length - 2] || "";
+      return parent ? `${parent}\\${base}` : base;
+    }
+    return base;
+  });
 }
 
 export function formatElapsed(ms) {

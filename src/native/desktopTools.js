@@ -33,10 +33,44 @@ export const DESKTOP_TOOL_LABELS = Object.freeze({
   stop_command: "Stopping a background command",
   list_skills: "Listing installed skills",
   use_skill: "Reading a skill's instructions",
-  read_skill_reference: "Reading a skill reference"
+  read_skill_reference: "Reading a skill reference",
+  capture_screen: "Capturing the screen",
+  get_active_window: "Identifying the active window",
+  list_open_windows: "Listing open windows",
+  inspect_window: "Inspecting a window",
+  inspect_accessibility_tree: "Inspecting the accessibility tree",
+  mouse_click: "Clicking the mouse",
+  mouse_double_click: "Double-clicking the mouse",
+  mouse_move: "Moving the mouse pointer",
+  mouse_drag: "Dragging with the mouse",
+  mouse_scroll: "Scrolling at the pointer",
+  keyboard_type: "Typing on the keyboard",
+  keyboard_press: "Pressing a key",
+  keyboard_hotkey: "Pressing a key combination",
+  keyboard_shortcuts: "Running keyboard shortcuts",
+  list_windows: "Listing open windows",
+  focus_window: "Focusing a window",
+  minimize_window: "Minimizing a window",
+  maximize_window: "Maximizing a window",
+  restore_window: "Restoring a window",
+  close_window: "Closing a window",
+  launch_application: "Launching an application",
+  open_application: "Opening an application",
+  get_application_status: "Checking an application's status",
+  switch_application: "Switching application",
+  clipboard_read: "Reading the clipboard",
+  clipboard_write: "Writing to the clipboard",
+  mouse_down: "Pressing the mouse button",
+  mouse_up: "Releasing the mouse button",
+  keyboard_down: "Holding a key down",
+  keyboard_up: "Releasing a key",
+  list_monitors: "Listing displays",
+  ui_automation_invoke: "Invoking a UI element",
+  ui_automation_set_text: "Setting element text",
+  get_element_text: "Reading element text"
 });
 
-const ACCESS_VALUES = new Set(["read", "contents", "write", "delete", "launch", "execute", "app", "system"]);
+const ACCESS_VALUES = new Set(["read", "contents", "write", "delete", "launch", "execute", "app", "system", "control"]);
 
 // The tools that can leave a different filesystem behind them. The explorer
 // reloads on the completion of one of these — and only on completion, so a
@@ -117,7 +151,7 @@ export async function releaseDesktopToolPolicy(owner) {
   }
 }
 
-export async function executeDesktopTool(tool, args, { operationId, chatId } = {}) {
+export async function executeDesktopTool(tool, args, { operationId, chatId, taskId } = {}) {
   requireDesktop();
   // Normalize args so the native terminal tool always receives a string array.
   const normalizedArgs = args && typeof args === "object" ? { ...args } : {};
@@ -136,12 +170,30 @@ export async function executeDesktopTool(tool, args, { operationId, chatId } = {
         operationId: typeof operationId === "string" && operationId ? operationId : null,
         // Scopes "Allow Always (Only for This Chat)" to the asking chat. The
         // native layer keeps that grant in memory only.
-        chatId: typeof chatId === "string" && chatId ? chatId : null
+        chatId: typeof chatId === "string" && chatId ? chatId : null,
+        // The durable task this call belongs to; a one-time approval becomes
+        // a grouped grant for exactly this task in the native layer.
+        taskId: typeof taskId === "string" && taskId ? taskId : null
       }
     });
   } catch (error) {
     throw new Error(bridgeError(error, "The Windows filesystem tool did not run."));
   }
+}
+
+/** Register the grouped scope the user approved for one task. The native
+ * boundary enforces exactly these categories/targets for this task only. */
+export async function grantDesktopTask({ taskId, chatId, categories, apps = [], paths = [] } = {}) {
+  requireDesktop();
+  return invoke("desktop_tool_grant_task", {
+    input: {
+      taskId: typeof taskId === "string" ? taskId : "",
+      chatId: typeof chatId === "string" ? chatId : "",
+      categories: Array.isArray(categories) ? categories : [],
+      apps: Array.isArray(apps) ? apps : [],
+      paths: Array.isArray(paths) ? paths : []
+    }
+  });
 }
 
 export function normalizeDesktopToolPrompt(payload) {

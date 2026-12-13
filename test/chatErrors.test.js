@@ -233,10 +233,10 @@ test("an uncategorised provider rejection shows the provider's own sentence", ()
   assert.equal(presentation.retry, false);
 });
 
-test("a rejection without a provider sentence keeps the ordinary fallback", () => {
+test("a server failure with its own sentence shows that sentence instead of a generic apology", () => {
   const presentation = presentChatError({ status: 500, code: "unexpected", message: "Something broke." });
-  assert.equal(presentation.title, "Something went wrong");
-  assert.equal(presentation.message, "Something went wrong. Please try again.");
+  assert.equal(presentation.title, "The model request failed");
+  assert.equal(presentation.message, "Something broke.");
   assert.equal(presentation.retry, true);
 });
 

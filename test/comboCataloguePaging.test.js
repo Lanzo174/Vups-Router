@@ -125,7 +125,9 @@ test("the queue still caps the probes at ten", () => {
 
 test("Combo AI execution and the chat picker are untouched", () => {
   const serverOrchestrator = read("../server/src/comboOrchestrator.js");
-  assert.match(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
+  // No artificial working-pool cap: every eligible configured model is in
+  // the sequential fallback chain.
+  assert.doesNotMatch(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
   assert.match(serverOrchestrator, /for \(let index = 0; index < working\.length; index \+= 1\)/);
   assert.match(read("src/components/reactbits/PromptBar.jsx"), /const openModelMenu = event => \{/);
 });

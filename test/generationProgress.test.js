@@ -124,17 +124,13 @@ test("only the newest running operation is reported, so repeats cannot duplicate
 test("the bar is one compact line and truncates long labels instead of wrapping", () => {
   const agent = read("src/components/AgentActivity.jsx");
   const css = read("src/components/AgentActivity.css");
-  assert.match(agent, /generationProgress/);
+  // ThoughtLine owns the one-line presentation now: fixed Thinking… label,
+  // no generation-progress label, no meta/detail/count spans, no spinner.
+  assert.doesNotMatch(agent, /generationProgress|progressBrief/);
   assert.match(agent, /<ThoughtLine/);
-  assert.match(agent, /label=\{stateLabel\}/);
-  assert.match(css, /\.vr-activity\[data-active\] \.vr-activity__head\s*\{[^}]*min-height:\s*30px/s);
-  assert.match(css, /\.vr-activity__head\s*\{[^}]*min-width:\s*0/s);
+  assert.match(agent, /label="Thinking…"/);
+  assert.doesNotMatch(agent, /vr-activity__meta|vr-activity__count|vr-activity__spin|vr-activity__loader/);
   assert.match(css, /\.vr-activity__thought\s*\{[^}]*min-width:\s*0/s);
-  assert.match(css, /\.vr-activity__meta\s*\{[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/s);
-  assert.match(css, /@media \(max-width: 430px\)[\s\S]*?\.vr-activity__meta[\s\S]*?display:\s*none/);
-  assert.match(css, /@media \(max-width: 360px\)[\s\S]*?\.vr-activity__count[\s\S]*?display:\s*none/);
-  assert.match(css, /\.vr-activity__spin\s*\{[^}]*animation/s);
-  assert.match(css, /prefers-reduced-motion[\s\S]*?\.vr-activity__spin\s*\{[^}]*animation:\s*none/s);
   assert.doesNotMatch(agent, /Step \d|Estimated|estimated|token count|\+800/);
 });
 
@@ -158,7 +154,9 @@ test("the thinking line rises with the assistant message instead of the composer
   assert.match(css, /\.vr-activity--message \.vr-activity__thought\s*\{[^}]*max-width:\s*100%/s);
   assert.doesNotMatch(read("src/chat.css"), /\.vr-activity--composer/);
   assert.match(agentSource(), /if \(rows\.length === 0 && !active\) return null/);
-  assert.match(agentSource(), /className="vr-activity__trace"/);
+  // The fold/step trace is ThoughtLine's own now, not a custom panel.
+  assert.doesNotMatch(agentSource(), /vr-activity__trace/);
+  assert.match(read("src/components/reactbits/ThoughtLine.jsx"), /thought-line__trace/);
 });
 
 test("downloads stay hidden until a complete artifact is committed", () => {
@@ -285,25 +283,34 @@ test("no brief line is filler, a percentage or an estimate", () => {
     .join("\n");
   assert.doesNotMatch(text, /Working\.\.\.|Almost done|Processing|Please wait|up to you shortly/i);
   assert.doesNotMatch(text, /\d+ ?%|~\s*\d|estimat/i);
-  assert.match(text, /Asking the model what to do next/);
+  assert.match(text, /Understanding your request…/);
+  assert.doesNotMatch(text, /Asking the model/, "internal model-round chatter is not user-visible progress");
+});
+
+test("per-model quota failures collapse into one fallback line without provider codes", () => {
+  const rows = liveRows([
+    { key: "provider:0", phase: "provider", status: "failed", code: "quota_exhausted", message: "openai/gpt-6.3-astra exhausted its quota or credits" },
+    { key: "provider:1", phase: "provider", status: "failed", code: "quota_exhausted", message: "qwen/qwen4-35b-a3b exhausted its quota or credits" },
+    { key: "provider:2", phase: "provider", status: "running", message: "Trying 4 models one at a time, in your order" }
+  ]);
+  const text = progressBrief({ workspacePath: "C:\\work", events: rows }).map(line => line.text).join("\n");
+  assert.match(text, /AI model unavailable\. Trying another configured model…/);
+  assert.doesNotMatch(text, /quota_exhausted|gpt-6\.3-astra|qwen4-35b/, "provider names and codes stay in diagnostics");
+  assert.equal(
+    rows.filter(row => row.label === "AI model unavailable. Trying another configured model…").length,
+    1,
+    "all candidate failures update the same row"
+  );
 });
 
 test("the brief is painted live above the steps and only on a turn in flight", () => {
   const agent = read("src/components/AgentActivity.jsx");
-  const css = read("src/components/AgentActivity.css");
-  assert.match(
-    agent,
-    /active\s*\?\s*progressBrief\(\{ requestText, workspacePath, permissionLabel, events \}\)/
-  );
-  assert.match(agent, /className="vr-activity__brief" aria-live="polite"/);
-  assert.ok(
-    agent.indexOf("vr-activity__brief") < agent.indexOf("vr-activity__trace"),
-    "the brief sits above the fold of steps"
-  );
-  assert.match(css, /\.vr-activity__brief\s*\{[^}]*list-style:\s*none/s);
-  assert.match(css, /\.vr-activity__brief-line\s*\{[^}]*text-overflow:\s*ellipsis/s);
-  // The three sources are the real ones: the user message that opened the turn,
-  // the folder bound to this chat, and the access mode the app is running under.
+  // The brief (You asked / Working folder / Local access context lines) is no
+  // longer rendered anywhere in chat: ThoughtLine is the only activity UI.
+  // The helper data still exists for records, but nothing paints it.
+  assert.doesNotMatch(agent, /progressBrief|vr-activity__brief/);
+  assert.match(agent, /label="Thinking…"/);
+  assert.match(agent, /steps=\{stepTexts\}/);
   const page = read("src/ChatPage.jsx");
   assert.match(page, /requestText=\{prompt\}/);
   assert.match(page, /workspacePath=\{workspacePath\}/);
@@ -372,7 +379,7 @@ test("a round of several calls is one line, and a later round adds to the histor
   assert.deepEqual(progressBrief({ workspacePath: "C:\\work", events: next }).map(line => line.text), [
     "Working folder: C:\\work",
     "Ran 3 tools",
-    "Asking the model what to do next",
+    "Understanding your request…",
     "Running 2 tools"
   ]);
 });
@@ -441,7 +448,7 @@ test("the model's own sentence is a line, where it really was said", () => {
   // never a credential — and its own suite pins it there. Here the client only
   // ever renders the line it was handed.
   const activity = read("src/chat/activity.js");
-  assert.match(activity, /label: cleanProgress\(event\.label\)\.slice\(0, 80\) \|\| message\.slice\(0, 80\)/);
+  assert.match(activity, /const labelFromMessage = cleanProgress\(event\.label\)\.slice\(0, 80\)/);
 });
 
 test("a round that grows keeps its line and the brief holds only the newest steps", () => {
@@ -470,9 +477,10 @@ test("a round that grows keeps its line and the brief holds only the newest step
     }))
   );
   const brief = progressBrief({ workspacePath: "C:\\work", events: many });
-  assert.equal(brief.length, 6, "the context line plus the five newest steps");
-  assert.equal(brief.at(1).text, "Asking the model what to do next 3");
-  assert.equal(brief.at(-1).text, "Asking the model what to do next 7");
+  // Eight model rounds are one user-visible transition, not eight lines:
+  // every "Asking the model" row collapses onto the same understanding row.
+  assert.equal(brief.length, 2, "the context line plus the single collapsed understanding row");
+  assert.equal(brief.at(-1).text, "Understanding your request…");
 });
 
 test("a failed or stopped call is never drawn as work that finished", () => {
@@ -591,15 +599,11 @@ test("only a tool row is renamed from its tool, so a result sentence survives", 
   );
 
   const agent = read("src/components/AgentActivity.jsx");
-  const css = read("src/components/AgentActivity.css");
-  assert.match(
-    agent,
-    /className="vr-activity__brief-line" data-kind=\{line\.kind\} data-status=\{line\.status \|\| undefined\}/
-  );
-  assert.match(css, /\.vr-activity__brief-line\[data-kind="narration"\]\s*\{[^}]*--font-sans/s);
-  assert.match(css, /\.vr-activity__brief-line\[data-kind="result"\]\s*\{[^}]*color:\s*var\(--text\)/s);
-  assert.match(css, /\.vr-activity__brief-line\[data-status="failed"\]\s*\{[^}]*color:\s*var\(--error\)/s);
-  assert.match(css, /\.vr-activity__brief-line\[data-status="cancelled"\]\s*\{[^}]*color:\s*var\(--muted-soft\)/s);
+  // Result sentences survive as ThoughtLine steps (mapped labels), not as
+  // separate brief lines; narration and failure steps keep their wording.
+  assert.doesNotMatch(agent, /vr-activity__brief-line/);
+  assert.match(agent, /userProgressLabel\(event\)/);
+  assert.match(agent, /steps=\{stepTexts\}/);
 
   const activity = read("src/chat/activity.js");
   assert.match(activity, /export function groupActivityRows\(rows = \[\]\)/);

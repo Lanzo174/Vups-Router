@@ -232,6 +232,29 @@ test("paged saves retain selected models that are outside the visible page", () 
   assert.deepEqual(payload.map(entry => entry.key), selected.map(entry => entry.key));
 });
 
+test("95 toggles build a 95-entry save payload in order with no duplicates", () => {
+  const catalog = Array.from({ length: 95 }, (_, index) => ({
+    key: `saved:bulk:bulk-model-${index}`,
+    kind: "saved",
+    configId: "bulk",
+    providerId: "bulk",
+    provider: "Bulk",
+    providerType: "openai_compatible",
+    model: `bulk-model-${index}`,
+    label: `Bulk Model ${index}`
+  }));
+  let selected = [];
+  for (const model of catalog) selected = toggleSelectedModel(selected, model);
+  assert.equal(selected.length, 95);
+  const page = catalog.slice(0, 10);
+  const payload = selectionForSave(selected, selectionCatalogForSave(selected, page));
+  assert.equal(payload.length, 95);
+  assert.deepEqual(payload.map(entry => entry.key), catalog.map(entry => entry.key));
+  assert.equal(new Set(payload.map(entry => entry.key)).size, 95);
+  const state = comboCatalogState({ selected: payload });
+  assert.equal(state.selectedCount, 95, "chat hydration reports the same 95");
+});
+
 test("runPoolSummary reports the real active and excluded counts", () => {
   assert.equal(runPoolSummary(null), null);
   assert.deepEqual(

@@ -26,6 +26,21 @@ export const SLASH_COMMANDS = [
 
 const BY_ACTION = new Map(SLASH_COMMANDS.map(command => [command.action, command]));
 
+/** URL-safe command token for a skill id ("React Dev!" -> "react-dev"). */
+export function skillSlug(id) {
+  const slug = String(id || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return slug && /^[a-z]/.test(slug) ? slug : "";
+}
+
+function skillBySlug(skills, slug) {
+  if (!Array.isArray(skills)) return null;
+  return skills.find(skill => skillSlug(skill?.id) === slug) || null;
+}
+
 // Only a token at the very start of the draft is a command. "/note this" inside
 // a sentence, or a path like "C:/project", stays ordinary text.
 const LEADING_TOKEN = /^\/([A-Za-z][\w-]*)([\s\S]*)$/;
@@ -36,7 +51,7 @@ const LEADING_TOKEN = /^\/([A-Za-z][\w-]*)([\s\S]*)$/;
    - "literal"  "/" alone, or a name nobody recognises → the draft is kept or
                 sent exactly as typed. An unknown command must not be silently
                 eaten, and a bare "/" must not crash or vanish. */
-export function classifySlash(rawText) {
+export function classifySlash(rawText, skills = []) {
   const text = String(rawText ?? "");
   const trimmed = text.trimStart();
   if (!trimmed.startsWith("/")) return { kind: "none", text };
@@ -48,8 +63,10 @@ export function classifySlash(rawText) {
   }
   const name = `/${match[1].toLowerCase()}`;
   const command = SLASH_COMMANDS.find(entry => entry.name === name);
-  if (!command) return { kind: "literal", reason: "unknown", text };
-  return { kind: "command", command, args: match[2].trim(), text };
+  if (command) return { kind: "command", command, args: match[2].trim(), text };
+  const skill = skillBySlug(skills, match[1].toLowerCase());
+  if (skill) return { kind: "skill", skillId: skill.id, args: match[2].trim(), text };
+  return { kind: "literal", reason: "unknown", text };
 }
 
 export function commandForAction(action) {
@@ -57,12 +74,27 @@ export function commandForAction(action) {
 }
 
 // The menu PromptBar shows when the draft starts with "/" and a name is typed.
-export function slashMenuItems() {
-  return SLASH_COMMANDS.map(command => ({
+// Built-in commands first, then every installed skill the registry reported.
+export function slashMenuItems(skills = []) {
+  const builtins = SLASH_COMMANDS.map(command => ({
     key: command.key,
     name: command.name,
     description: command.description
   }));
+  const skillItems = (Array.isArray(skills) ? skills : [])
+    .map(skill => {
+      const slug = skillSlug(skill?.id);
+      return slug
+        ? {
+            key: `skill:${skill.id}`,
+            name: `/${slug}`,
+            description: skill.description || skill.name || skill.id,
+            action: `skill:${skill.id}`
+          }
+        : null;
+    })
+    .filter(Boolean);
+  return [...builtins, ...skillItems];
 }
 
 /* /help answers in the composer notice strip, not in the transcript: the server

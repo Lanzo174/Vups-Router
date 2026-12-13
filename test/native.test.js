@@ -163,7 +163,9 @@ test("composer file picks never raise a second permission card", () => {
   assert.match(beforeSend, /does not accept images\. Choose a vision-capable model/);
   // Folder picks use a dedicated composer command instead of the approval broker.
   assert.match(chat, /pickComposerFolder\(\)/);
-  assert.match(prompt, /onPickFolder/);
+  // The composer folder-plus button was removed by product decision; folder
+  // attachment still flows through the workspace dialog and paperclip picks.
+  assert.doesNotMatch(prompt, /onPickFolder/);
   assert.doesNotMatch(prompt, /webkitdirectory/);
   // The assistant's own local operations still pass through the approval broker.
   assert.match(chat, /onDesktopToolApproval/);
@@ -205,8 +207,9 @@ test("several folders are allowed with a 25 folder/file cap", () => {
   const prompt = read("src/components/reactbits/PromptBar.jsx");
   const chat = read("src/ChatPage.jsx");
   assert.doesNotMatch(prompt, /Remove the current folder before adding another one/);
-  assert.match(prompt, /folderFileCount >= 25/);
-  assert.match(prompt, /onPickFolder\(\{ existing: attachmentsRef\.current \}\)/);
+  // The composer folder button was removed; the cap itself is still enforced
+  // in ChatPage's attachment pipeline (workspace dialog + paperclip paths).
+  assert.doesNotMatch(prompt, /onPickFolder/);
   assert.match(chat, /current >= ATTACHMENT_LIMITS\.folderFile/);
   assert.match(chat, /skipped: \[\]/, "folder picks do not report folder-level skips as file skips");
 });
@@ -238,10 +241,10 @@ test("native UI wires direct chat, camera, folder access, and unavailable tools 
   const prompt = read("src/components/reactbits/PromptBar.jsx");
   const controls = read("src/native/NativeChatControls.jsx");
   assert.match(chat, /showCamera=\{nativeShell === NATIVE_SHELLS\.android\}/);
-  assert.match(chat, /onPickFolder=/);
+  assert.doesNotMatch(chat, /onPickFolder=/);
   assert.match(chat, /NativePermissionDialog/);
   assert.match(prompt, /cameraInputRef/);
-  assert.match(prompt, /onPickFolder/);
+  assert.doesNotMatch(prompt, /onPickFolder/);
   assert.doesNotMatch(prompt, /folderInputRef|webkitdirectory/);
   assert.match(prompt, /capture="environment"/);
   // Each of the three choices carries its short explanation in the menu.

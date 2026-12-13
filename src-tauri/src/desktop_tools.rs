@@ -40,7 +40,7 @@ const MAX_COPY_ENTRIES: usize = 20_000;
 const MAX_COPY_DEPTH: usize = 32;
 const MAX_CANCELLED_OPERATIONS: usize = 256;
 
-const DESKTOP_TOOL_NAMES: [&str; 31] = [
+const DESKTOP_TOOL_NAMES: [&str; 65] = [
     "get_windows_known_folder",
     "list_directory",
     "list_recent_files",
@@ -72,6 +72,40 @@ const DESKTOP_TOOL_NAMES: [&str; 31] = [
     "list_skills",
     "use_skill",
     "read_skill_reference",
+    "capture_screen",
+    "get_active_window",
+    "list_open_windows",
+    "inspect_window",
+    "inspect_accessibility_tree",
+    "mouse_click",
+    "mouse_double_click",
+    "mouse_move",
+    "mouse_drag",
+    "mouse_scroll",
+    "keyboard_type",
+    "keyboard_press",
+    "keyboard_hotkey",
+    "keyboard_shortcuts",
+    "list_windows",
+    "focus_window",
+    "minimize_window",
+    "maximize_window",
+    "restore_window",
+    "close_window",
+    "launch_application",
+    "open_application",
+    "get_application_status",
+    "switch_application",
+    "clipboard_read",
+    "clipboard_write",
+    "mouse_down",
+    "mouse_up",
+    "keyboard_down",
+    "keyboard_up",
+    "list_monitors",
+    "ui_automation_invoke",
+    "ui_automation_set_text",
+    "get_element_text",
 ];
 
 /// How long an unanswered in-chat approval stays live before it is dropped.
@@ -209,6 +243,10 @@ struct ApprovalPrompt {
     /// possible.
     #[serde(default)]
     chat_id: String,
+    /// The task this card belongs to; a one-time approval is remembered as a
+    /// grouped grant for exactly this task (see TaskGrant).
+    #[serde(default)]
+    task_id: String,
     /// True when this card may offer the middle action. With a chat id, it
     /// covers ordinary reads, edits, writes and launches for this chat and is
     /// kept in memory only. Without one, it falls back to the older exact-file
@@ -637,6 +675,11 @@ pub struct ToolRequest {
     /// older exact-file permission can be remembered.
     #[serde(default)]
     chat_id: Option<String>,
+    /// The durable task (or fast-path turn) this call belongs to. A one-time
+    /// "Allow once" answer for that task becomes a grouped, expiring grant
+    /// keyed by it, so the rest of the task does not re-ask per operation.
+    #[serde(default)]
+    task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -717,7 +760,14 @@ fn action_access(action: &str) -> &'static str {
             "launch"
         }
         "command" | "start_command" | "stop_command" => "execute",
-        "app_list" | "app_find" | "process_list" | "command_output" => "system",
+        "app_list" | "app_find" | "process_list" | "command_output" | "screen_capture"
+        | "window_list" | "window_inspect" | "accessibility_inspect" | "app_status"
+        | "window_focus" | "window_minimize" | "window_maximize" | "window_restore"
+        | "monitor_list" | "element_read" => "system",
+        "mouse_click" | "mouse_drag" | "keyboard_type" | "keyboard_press" | "keyboard_hotkey"
+        | "keyboard_shortcuts" | "clipboard_read" | "clipboard_write" | "window_close"
+        | "mouse_down" | "mouse_up" | "keyboard_down" | "keyboard_up"
+        | "ui_automation_invoke" | "ui_automation_set_text" => "control",
         _ => READ_SCOPE,
     }
 }
@@ -739,6 +789,13 @@ fn action_read_only(action: &str) -> bool {
             | "skills_list"
             | "skills_use"
             | "skills_reference"
+            | "screen_capture"
+            | "window_list"
+            | "window_inspect"
+            | "accessibility_inspect"
+            | "app_status"
+            | "monitor_list"
+            | "element_read"
     )
 }
 
@@ -765,6 +822,19 @@ fn action_modifies_data(action: &str) -> bool {
             | "delete"
             | "command"
             | "start_command"
+            | "mouse_click"
+            | "mouse_drag"
+            | "keyboard_type"
+            | "keyboard_press"
+            | "keyboard_hotkey"
+            | "keyboard_shortcuts"
+            | "clipboard_write"
+            | "window_close"
+            | "mouse_down"
+            | "mouse_up"
+            | "keyboard_down"
+            | "ui_automation_invoke"
+            | "ui_automation_set_text"
     )
 }
 
@@ -1505,6 +1575,7 @@ fn make_prompt(
         command: spec.command,
         details: spec.details,
         chat_id: String::new(),
+        task_id: String::new(),
         // resolve_request decides this once it knows the chat scope; a prompt
         // built outside that path remembers nothing.
         can_persist: false,
@@ -1520,6 +1591,19 @@ fn chat_id_of(request: &ToolRequest) -> String {
         .filter(|value| !value.is_empty())
         .map(|value| truncate_text(value, 80))
         .unwrap_or_default()
+}
+
+/// The task a grouped one-time approval belongs to: the explicit task id when
+/// the caller sent one (durable tasks), else the per-turn operation id the
+/// fast path already scopes every call of a turn by.
+fn task_id_of(request: &ToolRequest) -> String {
+    let explicit = request
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_text(value, 80));
+    explicit.unwrap_or_else(|| operation_id_of(request))
 }
 
 fn operation_id_of(request: &ToolRequest) -> String {
@@ -1638,6 +1722,31 @@ fn optional_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+fn int_arg(args: &Value, key: &str) -> Result<i32, ToolFailure> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| ToolFailure {
+            code: "invalid_arguments".into(),
+            message: format!("This tool needs a whole-number \"{key}\" argument."),
+        })
+}
+
+fn optional_int_arg(args: &Value, key: &str, default: i32) -> i32 {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(default)
+}
+
+fn cu_failure(error: crate::computer_use::CuError) -> ToolFailure {
+    ToolFailure { code: error.code.to_string(), message: error.message }
+}
+
+fn computer_input_requires_approval(policy: &ToolPolicy) -> bool {
+    !matches!(policy.mode, ToolMode::Full)
 }
 
 fn process_key(args: &Value) -> Result<String, ToolFailure> {
@@ -2277,7 +2386,7 @@ fn resolve_request(
                 &operation_id,
             )
         }
-        "launch_app" => {
+        "launch_app" | "launch_application" | "open_application" => {
             let plan = find_app_plan(
                 optional_str(&args, "name"),
                 optional_str(&args, "path"),
@@ -2664,13 +2773,552 @@ fn resolve_request(
                 &operation_id,
             )
         }
+        // ─── Computer Use: observation (read-only, no card) ─────────────────
+        "capture_screen" => make_prompt(
+            policy,
+            tool,
+            PromptSpec {
+                action: "screen_capture",
+                scope_path: "Desktop screen".into(),
+                scope_name: "Desktop screen".into(),
+                summary: "Capture the screen".into(),
+                command: None,
+                details: Vec::new(),
+                destructive: false,
+            },
+            &operation_id,
+        ),
+        "get_active_window" => make_prompt(
+            policy,
+            tool,
+            PromptSpec {
+                action: "window_list",
+                scope_path: "Active window".into(),
+                scope_name: "Active window".into(),
+                summary: "Identify the active window".into(),
+                command: None,
+                details: Vec::new(),
+                destructive: false,
+            },
+            &operation_id,
+        ),
+        "list_open_windows" | "list_windows" => make_prompt(
+            policy,
+            tool,
+            PromptSpec {
+                action: "window_list",
+                scope_path: "Open windows".into(),
+                scope_name: "Open windows".into(),
+                summary: "List open windows".into(),
+                command: None,
+                details: Vec::new(),
+                destructive: false,
+            },
+            &operation_id,
+        ),
+        "inspect_window" => {
+            let title = required_str(&args, "titleContains", "The inspect tool needs a window title to find.")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "window_inspect",
+                    scope_path: title.to_string(),
+                    scope_name: title.to_string(),
+                    summary: format!("Inspect the window \"{title}\""),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "inspect_accessibility_tree" => {
+            let title = optional_str(&args, "titleContains").unwrap_or("");
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "accessibility_inspect",
+                    scope_path: if title.is_empty() { "Active window".into() } else { title.to_string() },
+                    scope_name: if title.is_empty() { "Active window".into() } else { title.to_string() },
+                    summary: "Inspect the accessibility tree".into(),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "get_application_status" => {
+            let name = required_str(&args, "name", "The status tool needs an application name.")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "app_status",
+                    scope_path: name.to_string(),
+                    scope_name: name.to_string(),
+                    summary: format!("Check whether \"{name}\" is running"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        // ─── Computer Use: benign window/move actions (no card) ────────────
+        "mouse_move" => {
+            let x = int_arg(&args, "x")?;
+            let y = int_arg(&args, "y")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "mouse_move",
+                    scope_path: format!("({x}, {y})"),
+                    scope_name: "Mouse pointer".into(),
+                    summary: format!("Move the mouse pointer to ({x}, {y})"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "mouse_scroll" => {
+            let x = int_arg(&args, "x")?;
+            let y = int_arg(&args, "y")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "mouse_scroll",
+                    scope_path: format!("({x}, {y})"),
+                    scope_name: "Mouse pointer".into(),
+                    summary: format!("Scroll at ({x}, {y})"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "focus_window" | "switch_application" => {
+            let title = required_str(&args, "titleContains", "The focus tool needs a window title to find.")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "window_focus",
+                    scope_path: title.to_string(),
+                    scope_name: title.to_string(),
+                    summary: format!("Bring the window \"{title}\" to the front"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "minimize_window" | "maximize_window" | "restore_window" => {
+            let title = required_str(&args, "titleContains", "The window tool needs a window title to find.")?;
+            let action = match tool {
+                "minimize_window" => "window_minimize",
+                "maximize_window" => "window_maximize",
+                _ => "window_restore",
+            };
+            let verb = match action {
+                "window_minimize" => "Minimize",
+                "window_maximize" => "Maximize",
+                _ => "Restore",
+            };
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action,
+                    scope_path: title.to_string(),
+                    scope_name: title.to_string(),
+                    summary: format!("{verb} the window \"{title}\""),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        // ─── Computer Use: input and clipboard (card unless Full access) ───
+        "mouse_click" | "mouse_double_click" => {
+            let element = optional_str(&args, "elementName");
+            if element.is_none() {
+                int_arg(&args, "x")?;
+                int_arg(&args, "y")?;
+            }
+            requires_approval = computer_input_requires_approval(policy);
+            let summary = match element {
+                Some(name) => format!("Click \"{name}\""),
+                None => format!(
+                    "Click at ({}, {})",
+                    args.get("x").and_then(Value::as_i64).unwrap_or(0),
+                    args.get("y").and_then(Value::as_i64).unwrap_or(0)
+                ),
+            };
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "mouse_click",
+                    scope_path: element.unwrap_or("pointer position").to_string(),
+                    scope_name: "Mouse pointer".into(),
+                    summary,
+                    command: None,
+                    details: vec![format!(
+                        "Button: {}",
+                        optional_str(&args, "button").unwrap_or("left")
+                    )],
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "mouse_drag" => {
+            int_arg(&args, "fromX")?;
+            int_arg(&args, "fromY")?;
+            int_arg(&args, "toX")?;
+            int_arg(&args, "toY")?;
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "mouse_drag",
+                    scope_path: "Mouse pointer".into(),
+                    scope_name: "Mouse pointer".into(),
+                    summary: "Drag with the mouse".into(),
+                    command: None,
+                    details: vec![format!(
+                        "From ({}, {}) to ({}, {})",
+                        args.get("fromX").and_then(Value::as_i64).unwrap_or(0),
+                        args.get("fromY").and_then(Value::as_i64).unwrap_or(0),
+                        args.get("toX").and_then(Value::as_i64).unwrap_or(0),
+                        args.get("toY").and_then(Value::as_i64).unwrap_or(0)
+                    )],
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_type" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return Err(ToolFailure {
+                    code: "invalid_arguments".into(),
+                    message: "The type tool needs text to type.".into(),
+                });
+            }
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_type",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: optional_str(&args, "windowTitleContains").unwrap_or("Active window").to_string(),
+                    summary: format!("Type {} characters", text.chars().count()),
+                    command: None,
+                    details: vec![format!("Text: \"{}\"", truncate_text(text, 160))],
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_press" => {
+            let key = required_str(&args, "key", "The press tool needs a key name.")?;
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_press",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: "Keyboard".into(),
+                    summary: format!("Press the {key} key"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_hotkey" => {
+            let keys = args.get("keys").and_then(Value::as_array);
+            match keys {
+                Some(items) if !items.is_empty() && items.len() <= 6 && items.iter().all(|v| v.as_str().is_some()) => {}
+                _ => {
+                    return Err(ToolFailure {
+                        code: "invalid_arguments".into(),
+                        message: "The hotkey tool needs a \"keys\" list of 1 to 6 key names.".into(),
+                    })
+                }
+            }
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_hotkey",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: "Keyboard".into(),
+                    summary: format!(
+                        "Press {} together",
+                        args.get("keys").and_then(Value::as_array)
+                            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" + "))
+                            .unwrap_or_default()
+                    ),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_shortcuts" => {
+            let combos = args.get("combinations").and_then(Value::as_array);
+            match combos {
+                Some(items)
+                    if !items.is_empty()
+                        && items.len() <= 10
+                        && items.iter().all(|v| v.as_array().map(|a| !a.is_empty() && a.iter().all(|k| k.as_str().is_some())).unwrap_or(false)) => {}
+                _ => {
+                    return Err(ToolFailure {
+                        code: "invalid_arguments".into(),
+                        message: "The shortcuts tool needs a \"combinations\" list of key-name lists.".into(),
+                    })
+                }
+            }
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_shortcuts",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: "Keyboard".into(),
+                    summary: format!(
+                        "Run {} keyboard shortcuts",
+                        args.get("combinations").and_then(Value::as_array).map(Vec::len).unwrap_or(0)
+                    ),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "close_window" => {
+            let title = required_str(&args, "titleContains", "The close tool needs a window title to find.")?;
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "window_close",
+                    scope_path: title.to_string(),
+                    scope_name: title.to_string(),
+                    summary: format!("Close the window \"{title}\""),
+                    command: None,
+                    details: vec![
+                        "An app with unsaved work may ask to save first; this only sends the close request.".into(),
+                    ],
+                    destructive: true,
+                },
+                &operation_id,
+            )
+        }
+        "clipboard_read" => {
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "clipboard_read",
+                    scope_path: "Clipboard".into(),
+                    scope_name: "Clipboard".into(),
+                    summary: "Read the clipboard contents".into(),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "clipboard_write" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return Err(ToolFailure {
+                    code: "invalid_arguments".into(),
+                    message: "The clipboard tool needs text to copy.".into(),
+                });
+            }
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "clipboard_write",
+                    scope_path: "Clipboard".into(),
+                    scope_name: "Clipboard".into(),
+                    summary: format!("Copy {} characters to the clipboard", text.chars().count()),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "mouse_down" | "mouse_up" => {
+            int_arg(&args, "x")?;
+            int_arg(&args, "y")?;
+            requires_approval = computer_input_requires_approval(policy);
+            let down = tool == "mouse_down";
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: if down { "mouse_down" } else { "mouse_up" },
+                    scope_path: format!(
+                        "({}, {})",
+                        args.get("x").and_then(Value::as_i64).unwrap_or(0),
+                        args.get("y").and_then(Value::as_i64).unwrap_or(0)
+                    ),
+                    scope_name: "Mouse pointer".into(),
+                    summary: format!(
+                        "{} the {} mouse button",
+                        if down { "Press down" } else { "Release" },
+                        optional_str(&args, "button").unwrap_or("left")
+                    ),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_down" => {
+            let key = required_str(&args, "key", "The key-down tool needs a key name.")?;
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_down",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: "Keyboard".into(),
+                    summary: format!("Hold the {key} key down"),
+                    command: None,
+                    details: vec!["Pair with keyboard_up to release it; a held key repeats in the focused app.".into()],
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "keyboard_up" => {
+            let key = required_str(&args, "key", "The key-up tool needs a key name.")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "keyboard_up",
+                    scope_path: optional_str(&args, "windowTitleContains").unwrap_or("active window").to_string(),
+                    scope_name: "Keyboard".into(),
+                    summary: format!("Release the {key} key"),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "list_monitors" => make_prompt(
+            policy,
+            tool,
+            PromptSpec {
+                action: "monitor_list",
+                scope_path: "Displays".into(),
+                scope_name: "Displays".into(),
+                summary: "List displays, bounds and DPI".into(),
+                command: None,
+                details: Vec::new(),
+                destructive: false,
+            },
+            &operation_id,
+        ),
+        "ui_automation_invoke" => {
+            let element = required_str(&args, "elementName", "The invoke tool needs an element name.")?;
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "ui_automation_invoke",
+                    scope_path: element.to_string(),
+                    scope_name: optional_str(&args, "windowTitleContains").unwrap_or("Active window").to_string(),
+                    summary: format!("Invoke \"{element}\""),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "ui_automation_set_text" => {
+            let element = required_str(&args, "elementName", "The set-text tool needs an element name.")?;
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            requires_approval = computer_input_requires_approval(policy);
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "ui_automation_set_text",
+                    scope_path: element.to_string(),
+                    scope_name: optional_str(&args, "windowTitleContains").unwrap_or("Active window").to_string(),
+                    summary: format!("Set \"{}\" to {} characters", truncate_text(element, 60), text.chars().count()),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
+        "get_element_text" => {
+            let element = required_str(&args, "elementName", "The read-element tool needs an element name.")?;
+            make_prompt(
+                policy,
+                tool,
+                PromptSpec {
+                    action: "element_read",
+                    scope_path: element.to_string(),
+                    scope_name: optional_str(&args, "windowTitleContains").unwrap_or("Active window").to_string(),
+                    summary: format!("Read the element \"{element}\""),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                &operation_id,
+            )
+        }
         _ => unreachable!(),
     };
     // The card may offer "Allow Always (Only for This Chat)" only once it knows
     // which chat asked. Without a chat id it falls back to the older exact-file
     // permission, which is the only thing that can be matched later.
     approval.chat_id = chat_id_of(request);
+    approval.task_id = task_id_of(request);
     approval.can_persist = prompt_can_remember(&approval);
+    if requires_approval && !approval.task_id.is_empty() {
+        approval.details.push(grouped_scope_detail(&approval));
+    }
     Ok(ResolvedRequest {
         tool: tool.to_string(),
         args,
@@ -3799,6 +4447,239 @@ fn run_resolved(
             )?;
             crate::skills::tool_reference(id, path).map_err(skill_failure)
         }
+        "capture_screen" => {
+            let scope = optional_str(&request.args, "scope").unwrap_or("screen");
+            let max_width = optional_int_arg(&request.args, "maxWidth", 1280);
+            let title_contains = optional_str(&request.args, "titleContains");
+            crate::computer_use::capture_screen_scoped(scope, max_width, title_contains).map_err(cu_failure)
+        }
+        "get_active_window" => crate::computer_use::active_window_value().map_err(cu_failure),
+        "list_open_windows" | "list_windows" => {
+            let limit = optional_int_arg(&request.args, "limit", 50) as usize;
+            Ok(crate::computer_use::list_windows_value(limit))
+        }
+        "inspect_window" => {
+            let title = required_str(&request.args, "titleContains", "The inspect tool needs a window title to find.")?;
+            let info = crate::computer_use::find_window(title).map_err(cu_failure)?;
+            Ok(crate::computer_use::inspect_window_value(&info))
+        }
+        "inspect_accessibility_tree" => {
+            let window = match optional_str(&request.args, "titleContains") {
+                Some(title) => crate::computer_use::find_window(title).map_err(cu_failure)?,
+                None => crate::computer_use::active_window().map_err(cu_failure)?,
+            };
+            let max_depth = optional_int_arg(&request.args, "maxDepth", 4);
+            let max_elements = optional_int_arg(&request.args, "maxElements", 120);
+            crate::computer_use::inspect_accessibility_tree(&window, max_depth, max_elements)
+                .map_err(cu_failure)
+        }
+        "get_application_status" => {
+            let name = required_str(&request.args, "name", "The status tool needs an application name.")?;
+            Ok(crate::computer_use::application_status(name))
+        }
+        "mouse_move" => {
+            crate::computer_use::mouse_move(int_arg(&request.args, "x")?, int_arg(&request.args, "y")?)
+                .map_err(cu_failure)
+        }
+        "mouse_click" | "mouse_double_click" => {
+            let (x, y) = match optional_str(&request.args, "elementName") {
+                Some(element) => {
+                    let window = match optional_str(&request.args, "windowTitleContains") {
+                        Some(title) => crate::computer_use::focus_window_info(title).map_err(cu_failure)?,
+                        None => crate::computer_use::active_window().map_err(cu_failure)?,
+                    };
+                    let bounds = crate::computer_use::find_element_bounds(&window, element)
+                        .map_err(cu_failure)?
+                        .ok_or_else(|| ToolFailure {
+                            code: "element_not_found".into(),
+                            message: format!(
+                                "No element named \"{}\" was found in \"{}\". Nothing was clicked; inspect the window and retry.",
+                                truncate_text(element, 80),
+                                truncate_text(&window.title, 80)
+                            ),
+                        })?;
+                    (bounds.0 + bounds.2 / 2, bounds.1 + bounds.3 / 2)
+                }
+                None => {
+                    // A named target window is focused and verified first so
+                    // the click cannot land in whatever happens to be active.
+                    // relativeToWindow offsets x/y from that window's origin.
+                    let mut base_x = 0i32;
+                    let mut base_y = 0i32;
+                    if let Some(title) = optional_str(&request.args, "windowTitleContains") {
+                        let info = crate::computer_use::focus_window_info(title).map_err(cu_failure)?;
+                        if request.args.get("relativeToWindow").and_then(Value::as_bool).unwrap_or(false) {
+                            base_x = info.x;
+                            base_y = info.y;
+                        }
+                    }
+                    (
+                        int_arg(&request.args, "x")? + base_x,
+                        int_arg(&request.args, "y")? + base_y,
+                    )
+                }
+            };
+            let button = optional_str(&request.args, "button").unwrap_or("left");
+            crate::computer_use::mouse_click(x, y, button, request.tool == "mouse_double_click")
+                .map_err(cu_failure)
+        }
+        "mouse_drag" => crate::computer_use::mouse_drag(
+            int_arg(&request.args, "fromX")?,
+            int_arg(&request.args, "fromY")?,
+            int_arg(&request.args, "toX")?,
+            int_arg(&request.args, "toY")?,
+        )
+        .map_err(cu_failure),
+        "mouse_scroll" => {
+            let delta_y = optional_int_arg(&request.args, "deltaY", 0);
+            let delta_x = optional_int_arg(&request.args, "deltaX", 0);
+            if delta_x == 0 && delta_y == 0 {
+                return Err(ToolFailure {
+                    code: "invalid_arguments".into(),
+                    message: "The scroll tool needs a nonzero deltaY or deltaX (120 per notch).".into(),
+                });
+            }
+            crate::computer_use::mouse_scroll(
+                int_arg(&request.args, "x")?,
+                int_arg(&request.args, "y")?,
+                delta_x,
+                delta_y,
+            )
+            .map_err(cu_failure)
+        }
+        "keyboard_type" => {
+            let text = request.args.get("text").and_then(Value::as_str).ok_or_else(|| ToolFailure {
+                code: "invalid_arguments".into(),
+                message: "The type tool needs text to type.".into(),
+            })?;
+            crate::computer_use::keyboard_type(
+                text,
+                optional_str(&request.args, "windowTitleContains"),
+            )
+            .map_err(cu_failure)
+        }
+        "keyboard_press" => {
+            let key = required_str(&request.args, "key", "The press tool needs a key name.")?;
+            crate::computer_use::keyboard_press(
+                key,
+                optional_str(&request.args, "windowTitleContains"),
+            )
+            .map_err(cu_failure)
+        }
+        "keyboard_hotkey" => {
+            let keys: Vec<String> = request
+                .args
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            crate::computer_use::keyboard_hotkey(
+                &keys,
+                optional_str(&request.args, "windowTitleContains"),
+            )
+            .map_err(cu_failure)
+        }
+        "keyboard_shortcuts" => {
+            let combos: Vec<Vec<String>> = request
+                .args
+                .get("combinations")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| {
+                            v.as_array().map(|a| {
+                                a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect::<Vec<_>>()
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let window = optional_str(&request.args, "windowTitleContains");
+            for (index, keys) in combos.iter().enumerate() {
+                crate::computer_use::keyboard_hotkey(keys, window).map_err(|mut e| {
+                    e.message = format!(
+                        "{} ({} of {} shortcuts had already run.)",
+                        e.message,
+                        index,
+                        combos.len()
+                    );
+                    cu_failure(e)
+                })?;
+            }
+            Ok(json!({ "pressed": true, "shortcuts": combos.len() }))
+        }
+        "focus_window" | "switch_application" => {
+            let title = required_str(&request.args, "titleContains", "The focus tool needs a window title to find.")?;
+            crate::computer_use::focus_window(title).map_err(cu_failure)
+        }
+        "minimize_window" | "maximize_window" | "restore_window" => {
+            let title = required_str(&request.args, "titleContains", "The window tool needs a window title to find.")?;
+            let action = match request.tool.as_str() {
+                "minimize_window" => "minimize",
+                "maximize_window" => "maximize",
+                _ => "restore",
+            };
+            crate::computer_use::window_action(title, action).map_err(cu_failure)
+        }
+        "close_window" => {
+            let title = required_str(&request.args, "titleContains", "The close tool needs a window title to find.")?;
+            crate::computer_use::close_window(title).map_err(cu_failure)
+        }
+        "clipboard_read" => crate::computer_use::clipboard_read().map_err(cu_failure),
+        "clipboard_write" => {
+            let text = request.args.get("text").and_then(Value::as_str).ok_or_else(|| ToolFailure {
+                code: "invalid_arguments".into(),
+                message: "The clipboard tool needs text to copy.".into(),
+            })?;
+            crate::computer_use::clipboard_write(text).map_err(cu_failure)
+        }
+        "mouse_down" | "mouse_up" => crate::computer_use::mouse_button_at(
+            int_arg(&request.args, "x")?,
+            int_arg(&request.args, "y")?,
+            optional_str(&request.args, "button").unwrap_or("left"),
+            request.tool == "mouse_down",
+        )
+        .map_err(cu_failure),
+        "keyboard_down" => {
+            let key = required_str(&request.args, "key", "The key-down tool needs a key name.")?;
+            crate::computer_use::keyboard_key_down(
+                key,
+                optional_str(&request.args, "windowTitleContains"),
+            )
+            .map_err(cu_failure)
+        }
+        "keyboard_up" => {
+            let key = required_str(&request.args, "key", "The key-up tool needs a key name.")?;
+            crate::computer_use::keyboard_key_up(key).map_err(cu_failure)
+        }
+        "list_monitors" => Ok(crate::computer_use::list_monitors_value()),
+        "ui_automation_invoke" => {
+            let element = required_str(&request.args, "elementName", "The invoke tool needs an element name.")?;
+            crate::computer_use::ui_automation_invoke(
+                optional_str(&request.args, "windowTitleContains"),
+                element,
+            )
+            .map_err(cu_failure)
+        }
+        "ui_automation_set_text" => {
+            let element = required_str(&request.args, "elementName", "The set-text tool needs an element name.")?;
+            let text = request.args.get("text").and_then(Value::as_str).unwrap_or("");
+            crate::computer_use::ui_automation_set_text(
+                optional_str(&request.args, "windowTitleContains"),
+                element,
+                text,
+            )
+            .map_err(cu_failure)
+        }
+        "get_element_text" => {
+            let element = required_str(&request.args, "elementName", "The read-element tool needs an element name.")?;
+            crate::computer_use::ui_automation_read_text(
+                optional_str(&request.args, "windowTitleContains"),
+                element,
+            )
+            .map_err(cu_failure)
+        }
         _ => Err(ToolFailure {
             code: "unknown_tool".into(),
             message: "That local tool is not available.".into(),
@@ -3839,17 +4720,153 @@ struct ChatGrant {
     command: String,
 }
 
-/// The standing approvals for this account. "Allow once" is deliberately absent:
-/// it authorizes only the call it answered, so the next operation asks again
-/// instead of inheriting a decision the user made about different work.
+/// One grouped, task-scoped approval: the user approved one operation for
+/// this task, and the native boundary may now run the other operations of
+/// the same category for the same task inside the approved targets without
+/// asking again. Kept in memory only, expiring, and revoked when the task
+/// ends (cancel), the account signs out, or the mode narrows. It can never
+/// authorize a different task, a different category, a destructive target
+/// other than the exact one approved, or an external command other than the
+/// exact one approved.
+#[derive(Clone, Debug, PartialEq)]
+struct TaskGrant {
+    owner: String,
+    chat_id: String,
+    task_id: String,
+    /// `computer`, `files`, `destructive` or `external`.
+    category: String,
+    /// Lower-cased scope labels (app/window names) approved for computer use.
+    apps: Vec<String>,
+    /// Canonical roots (files) or exact paths (destructive) approved.
+    paths: Vec<String>,
+    /// Lower-cased exact command lines approved for external actions.
+    commands: Vec<String>,
+    created_at: i64,
+    expires_at: i64,
+}
+
+/// How long a grouped task approval lives if nothing revokes it first. The
+/// fast path revokes on operation cancel (every run end); durable tasks rely
+/// on this bound plus sign-out/narrowing revocation.
+const TASK_GRANT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+
+fn is_computer_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "capture_screen"
+            | "get_active_window"
+            | "list_open_windows"
+            | "list_windows"
+            | "inspect_window"
+            | "inspect_accessibility_tree"
+            | "mouse_click"
+            | "mouse_double_click"
+            | "mouse_move"
+            | "mouse_drag"
+            | "mouse_scroll"
+            | "mouse_down"
+            | "mouse_up"
+            | "keyboard_type"
+            | "keyboard_press"
+            | "keyboard_hotkey"
+            | "keyboard_shortcuts"
+            | "keyboard_down"
+            | "keyboard_up"
+            | "list_monitors"
+            | "ui_automation_invoke"
+            | "ui_automation_set_text"
+            | "get_element_text"
+            | "focus_window"
+            | "switch_application"
+            | "minimize_window"
+            | "maximize_window"
+            | "restore_window"
+            | "close_window"
+            | "clipboard_read"
+            | "clipboard_write"
+            | "launch_app"
+            | "launch_application"
+            | "open_application"
+            | "find_app"
+            | "list_installed_apps"
+            | "open_path"
+            | "open_url"
+            | "list_processes"
+            | "get_application_status"
+    )
+}
+
+/// The permission category a prompt belongs to. Approval is grouped by
+/// category for the task; a grant in one category never covers another.
+fn permission_category(prompt: &ApprovalPrompt) -> &'static str {
+    if prompt.destructive || prompt.access == "delete" || prompt.tool == "close_app" {
+        return "destructive";
+    }
+    match prompt.tool.as_str() {
+        "run_command" | "start_command" | "stop_command" | "open_terminal" => return "external",
+        _ => {}
+    }
+    if is_computer_tool(&prompt.tool) {
+        return "computer";
+    }
+    if matches!(prompt.access.as_str(), "read" | "contents" | "write") {
+        return "files";
+    }
+    "external"
+}
+
+fn prompt_target_label(prompt: &ApprovalPrompt) -> String {
+    prompt.scope_name.trim().to_ascii_lowercase()
+}
+
+fn is_generic_target_label(label: &str) -> bool {
+    label.is_empty()
+        || label.contains("desktop")
+        || label.contains("active window")
+        || label.contains("screen")
+}
+
+/// The sentence on the card that says what one approval actually covers for
+/// this task, so "Allow once" is never a surprise scope.
+fn grouped_scope_detail(prompt: &ApprovalPrompt) -> String {
+    let target = if prompt.scope_name.trim().is_empty() {
+        prompt.scope_path.as_str()
+    } else {
+        prompt.scope_name.as_str()
+    };
+    match permission_category(prompt) {
+        "computer" => format!(
+            "Approving also covers this task's computer-control actions for {target} (keyboard, mouse, screenshots and window actions) until this task ends."
+        ),
+        "files" => format!(
+            "Approving also covers this task's file operations in {} until this task ends.",
+            prompt.scope_path
+        ),
+        "destructive" => format!(
+            "This approval covers only {} for this task. Other deletions will ask again.",
+            prompt.scope_path
+        ),
+        _ => "This approval covers only this exact operation for this task.".to_string(),
+    }
+}
+
+/// The standing approvals for this account. "Allow once" is recorded as a
+/// task-scoped grouped grant (TaskGrant), never as a permanent permission.
 #[derive(Clone, Default)]
 struct ApprovedScope {
     grants: GrantStore,
     chat_grants: Vec<ChatGrant>,
+    task_grants: Vec<TaskGrant>,
 }
 
 impl ApprovedScope {
     fn covers(&mut self, policy: &ToolPolicy, prompt: &ApprovalPrompt) -> bool {
+        // A grouped task grant is checked first and independently of the
+        // permanent-remembrance rules below: it is how one approval covers
+        // the rest of this task's declared actions without asking per call.
+        if self.task_grant_covers(policy, prompt) {
+            return true;
+        }
         // Deletes, commands, process control and unaddressable targets always
         // ask; the card never offered to remember them.
         if !prompt.can_persist {
@@ -3876,21 +4893,224 @@ impl ApprovedScope {
             .covers(&policy.owner, &prompt.access, Path::new(&prompt.scope_path))
     }
 
-    /// Only an explicit "Allow Always" answer is stored. With a chat id it is
-    /// kept in memory for that chat only; without one it falls back to the
-    /// older exact-file permission on disk.
+    fn task_grant_covers(&mut self, policy: &ToolPolicy, prompt: &ApprovalPrompt) -> bool {
+        if prompt.task_id.is_empty() {
+            return false;
+        }
+        let now = now_millis();
+        self.task_grants.retain(|grant| grant.expires_at > now);
+        let category = permission_category(prompt);
+        let label = prompt_target_label(prompt);
+        let path = Path::new(&prompt.scope_path);
+        let command = prompt.command.as_deref().unwrap_or("").to_ascii_lowercase();
+        self.task_grants.iter().any(|grant| {
+            if grant.owner != policy.owner || grant.task_id != prompt.task_id || grant.category != category {
+                return false;
+            }
+            if !prompt.chat_id.is_empty() && !grant.chat_id.is_empty() && grant.chat_id != prompt.chat_id {
+                return false;
+            }
+            match category {
+                "destructive" => grant
+                    .paths
+                    .iter()
+                    .any(|approved| same_path(Path::new(approved), path)),
+                "files" => grant
+                    .paths
+                    .iter()
+                    .any(|root| same_path(Path::new(root), path) || path_within(Path::new(root), path)),
+                "external" => {
+                    !command.is_empty()
+                        && grant.commands.iter().any(|approved| approved == &command)
+                }
+                _ => {
+                    grant.apps.is_empty()
+                        || is_generic_target_label(&label)
+                        || grant
+                            .apps
+                            .iter()
+                            .any(|approved| approved == &label || label.contains(approved.as_str()) || approved.contains(label.as_str()))
+                }
+            }
+        })
+    }
+
+    /// Record one grouped approval for this task. Protected system locations
+    /// never become grouped grants: they ask every time, by design.
+    fn remember_task_grant(&mut self, policy: &ToolPolicy, prompt: &ApprovalPrompt) {
+        if prompt.task_id.is_empty() {
+            return;
+        }
+        if requires_fresh_approval(policy, Path::new(&prompt.scope_path)) {
+            return;
+        }
+        let category = permission_category(prompt).to_string();
+        let label = prompt_target_label(prompt);
+        let mut apps: Vec<String> = Vec::new();
+        if category == "computer" && !is_generic_target_label(&label) {
+            apps.push(label);
+        }
+        let mut paths: Vec<String> = Vec::new();
+        match category.as_str() {
+            "files" => {
+                let root = policy
+                    .workspace_root
+                    .as_deref()
+                    .map(path_text)
+                    .unwrap_or_else(|| path_text(Path::new(&prompt.scope_path)));
+                paths.push(root);
+            }
+            "destructive" => paths.push(path_text(&canonical_for_policy(Path::new(&prompt.scope_path)))),
+            _ => {}
+        }
+        let mut commands: Vec<String> = Vec::new();
+        if category == "external" {
+            if let Some(command) = prompt.command.as_deref() {
+                let command = command.trim().to_ascii_lowercase();
+                if !command.is_empty() {
+                    commands.push(command);
+                }
+            }
+        }
+        let now = now_millis();
+        let expires_at = now + TASK_GRANT_TTL_MS;
+        if let Some(existing) = self.task_grants.iter_mut().find(|grant| {
+            grant.owner == policy.owner && grant.task_id == prompt.task_id && grant.category == category
+        }) {
+            for app in apps {
+                if !existing.apps.contains(&app) {
+                    existing.apps.push(app);
+                }
+            }
+            for path in paths {
+                if !existing.paths.contains(&path) {
+                    existing.paths.push(path);
+                }
+            }
+            for command in commands {
+                if !existing.commands.contains(&command) {
+                    existing.commands.push(command);
+                }
+            }
+            existing.expires_at = expires_at;
+            return;
+        }
+        self.task_grants.push(TaskGrant {
+            owner: policy.owner.clone(),
+            chat_id: prompt.chat_id.clone(),
+            task_id: prompt.task_id.clone(),
+            category,
+            apps,
+            paths,
+            commands,
+            created_at: now,
+            expires_at,
+        });
+        if self.task_grants.len() > MAX_GRANTS {
+            let overflow = self.task_grants.len() - MAX_GRANTS;
+            self.task_grants.drain(0..overflow);
+        }
+    }
+
+    /// Revoke every grouped grant for one task/operation (task end or Stop).
+    fn revoke_task_grants(&mut self, task_or_operation_id: &str) {
+        self.task_grants
+            .retain(|grant| grant.task_id != task_or_operation_id);
+    }
+
+    /// Register the grouped scope the user approved for one task before it
+    /// started (the one-card plan approval). Categories are validated by the
+    /// caller; destructive paths stay exact, files stay inside the given
+    /// roots, computer apps stay named.
+    fn grant_task_categories(
+        &mut self,
+        policy: &ToolPolicy,
+        chat_id: &str,
+        task_id: &str,
+        categories: &[String],
+        apps: &[String],
+        paths: &[String],
+    ) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        let now = now_millis();
+        let expires_at = now + TASK_GRANT_TTL_MS;
+        let app_labels: Vec<String> = apps
+            .iter()
+            .map(|app| app.trim().to_ascii_lowercase())
+            .filter(|app| !app.is_empty())
+            .take(8)
+            .collect();
+        let canonical_paths: Vec<String> = paths
+            .iter()
+            .filter(|path| !path.trim().is_empty())
+            .take(8)
+            .map(|path| path_text(&canonical_for_policy(Path::new(path.trim()))))
+            .collect();
+        for category in categories {
+            if let Some(existing) = self.task_grants.iter_mut().find(|grant| {
+                grant.owner == policy.owner && grant.task_id == task_id && grant.category == *category
+            }) {
+                if category == "computer" {
+                    for app in &app_labels {
+                        if !existing.apps.contains(app) {
+                            existing.apps.push(app.clone());
+                        }
+                    }
+                }
+                if category == "files" || category == "destructive" {
+                    for path in &canonical_paths {
+                        if !existing.paths.contains(path) {
+                            existing.paths.push(path.clone());
+                        }
+                    }
+                }
+                existing.expires_at = expires_at;
+                continue;
+            }
+            self.task_grants.push(TaskGrant {
+                owner: policy.owner.clone(),
+                chat_id: chat_id.to_string(),
+                task_id: task_id.to_string(),
+                category: category.clone(),
+                apps: if category == "computer" { app_labels.clone() } else { Vec::new() },
+                paths: if category == "files" || category == "destructive" {
+                    canonical_paths.clone()
+                } else {
+                    Vec::new()
+                },
+                commands: Vec::new(),
+                created_at: now,
+                expires_at,
+            });
+        }
+        if self.task_grants.len() > MAX_GRANTS {
+            let overflow = self.task_grants.len() - MAX_GRANTS;
+            self.task_grants.drain(0..overflow);
+        }
+    }
+
+    /// Only an explicit "Allow Always" answer is stored as permanent consent.
+    /// With a chat id it is kept in memory for that chat only; without one it
+    /// falls back to the older exact-file permission on disk. "Allow once"
+    /// instead becomes the grouped task grant above.
     fn remember(
         &mut self,
         policy: &ToolPolicy,
         prompt: &ApprovalPrompt,
         decision: ApprovalDecision,
     ) -> Result<(), String> {
-        if !prompt.can_persist {
-            return Ok(());
-        }
         match decision {
-            ApprovalDecision::Denied | ApprovalDecision::Once => Ok(()),
+            ApprovalDecision::Denied => Ok(()),
+            ApprovalDecision::Once => {
+                self.remember_task_grant(policy, prompt);
+                Ok(())
+            }
             ApprovalDecision::AlwaysResource => {
+                if !prompt.can_persist {
+                    return Ok(());
+                }
                 let path = path_text(&canonical_for_policy(Path::new(&prompt.scope_path)));
                 let command = prompt.command.clone().unwrap_or_default();
                 if !prompt.chat_id.is_empty() {
@@ -3928,6 +5148,7 @@ impl ApprovedScope {
     /// A narrowing mode switch revokes both kinds of standing consent.
     fn clear(&mut self, owner: &str) -> Result<(), String> {
         self.chat_grants.retain(|grant| grant.owner != owner);
+        self.task_grants.retain(|grant| grant.owner != owner);
         self.grants.clear(owner).map(|_| ())
     }
 
@@ -3937,6 +5158,7 @@ impl ApprovedScope {
     /// revokes in Settings, so they stay for that account's next sign-in.
     fn forget_chat_grants(&mut self, owner: &str) {
         self.chat_grants.retain(|grant| grant.owner != owner);
+        self.task_grants.retain(|grant| grant.owner != owner);
     }
 }
 
@@ -4446,6 +5668,11 @@ pub async fn desktop_tool_cancel_operation(
         return Err("A valid operation id is required.".to_string());
     }
     let cancelled = state.broker.cancel_operation(operation_id);
+    // The task that owned this operation is over (Stop, or the run's own
+    // end-of-turn cancel): its grouped one-time approvals die with it.
+    if let Ok(mut scopes) = state.scopes.lock() {
+        scopes.revoke_task_grants(operation_id);
+    }
     state.cancels.cancel(operation_id);
     let killed = state.processes.kill_operation(operation_id);
     let mut result = cancelled;
@@ -4525,6 +5752,61 @@ pub async fn desktop_tool_grants_clear(
         .map_err(|_| "Filesystem permission state is unavailable.".to_string())?;
     scope.grants.ensure_loaded(&app);
     scope.grants.clear(&policy.owner)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantTaskInput {
+    task_id: String,
+    #[serde(default)]
+    chat_id: String,
+    categories: Vec<String>,
+    #[serde(default)]
+    apps: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+/// Register the grouped scope the user approved for one task (the single
+/// plan approval card). The native boundary enforces exactly these
+/// categories/targets for this task only, until expiry or revocation.
+#[tauri::command]
+pub async fn desktop_tool_grant_task(
+    state: State<'_, DesktopToolState>,
+    input: GrantTaskInput,
+) -> Result<bool, String> {
+    let policy = policy_of(&state)?;
+    let task_id = truncate_text(input.task_id.trim(), 80);
+    if task_id.is_empty() {
+        return Err("A task id is required to record the grouped approval.".to_string());
+    }
+    const KNOWN: [&str; 4] = ["computer", "files", "destructive", "external"];
+    let mut categories: Vec<String> = Vec::new();
+    for category in &input.categories {
+        let normalized = category.trim().to_ascii_lowercase();
+        if !KNOWN.contains(&normalized.as_str()) {
+            return Err(format!("Unknown permission category \"{}\".", truncate_text(category, 40)));
+        }
+        if !categories.contains(&normalized) {
+            categories.push(normalized);
+        }
+    }
+    if categories.is_empty() {
+        return Err("At least one permission category is required.".to_string());
+    }
+    let mut scope = state
+        .scopes
+        .lock()
+        .map_err(|_| "Filesystem permission state is unavailable.".to_string())?;
+    scope.grant_task_categories(
+        &policy,
+        input.chat_id.trim(),
+        &task_id,
+        &categories,
+        &input.apps,
+        &input.paths,
+    );
+    Ok(true)
 }
 
 #[tauri::command]
@@ -4666,6 +5948,7 @@ mod tests {
                 }),
                 operation_id: Some("op-terminal".into()),
                 chat_id: None,
+                task_id: None,
             },
         )
         .expect("resolve a real terminal request");
@@ -4683,6 +5966,7 @@ mod tests {
                 args: json!({ "program": "vupsrouter-no-such-program-qz" }),
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
             },
         )
         .expect_err("a program that is not installed is refused, not launched");
@@ -4695,6 +5979,7 @@ mod tests {
                 args: json!({ "program": "opencode && calc" }),
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
             },
         )
         .expect_err("shell text is not a program name");
@@ -4707,6 +5992,7 @@ mod tests {
                 args: json!({ "args": ["-NoExit"] }),
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
             },
         )
         .expect_err("arguments need a program");
@@ -4719,6 +6005,7 @@ mod tests {
                 args: json!({ "program": "powershell.exe", "cwd": root.to_string_lossy() }),
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
             },
         )
         .expect("resolve in Full access");
@@ -4765,6 +6052,7 @@ mod tests {
             &ToolRequest {
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
                 tool: "read_file".into(),
                 args: json!({ "path": root.join(".env").to_string_lossy() }),
             },
@@ -4813,6 +6101,7 @@ mod tests {
         let request = ToolRequest {
             operation_id: None,
             chat_id: None,
+                task_id: None,
             tool: "read_file".into(),
             args: json!({ "path": "../outside.txt" }),
         };
@@ -4820,6 +6109,7 @@ mod tests {
         let request = ToolRequest {
             operation_id: None,
             chat_id: None,
+                task_id: None,
             tool: "read_file".into(),
             args: json!({ "path": root.join("notes.txt").to_string_lossy() }),
         };
@@ -4835,6 +6125,7 @@ mod tests {
         let request = ToolRequest {
             operation_id: None,
             chat_id: None,
+                task_id: None,
             tool: "read_file".into(),
             args: json!({ "path": file.to_string_lossy() }),
         };
@@ -4860,6 +6151,67 @@ mod tests {
     }
 
     #[test]
+    fn workspace_root_itself_is_within_and_drive_root_is_outside() {
+        let root = temp_root();
+        assert!(path_within(&root, &root), "the authorized root itself must be accepted");
+        assert!(
+            !path_within(&root, Path::new("C:\\")),
+            "the drive root is outside a workspace rooted below it"
+        );
+        fs::remove_dir_all(&root).expect("remove test root");
+    }
+
+    #[test]
+    fn computer_use_input_asks_and_denial_blocks_execution() {
+        let root = temp_root();
+        for (name, args) in [
+            ("keyboard_type", json!({ "text": "hello" })),
+            ("keyboard_press", json!({ "key": "Enter" })),
+            ("mouse_click", json!({ "x": 10, "y": 10 })),
+            ("clipboard_write", json!({ "text": "secret-ish" })),
+            ("clipboard_read", json!({})),
+        ] {
+            let mut asked = 0usize;
+            let response = execute_tool_with(
+                &policy(ToolMode::Ask, Some(&root)),
+                &tool(name, args),
+                &mut ApprovedScope::default(),
+                |_| {
+                    asked += 1;
+                    ApprovalDecision::Denied
+                },
+            );
+            assert_eq!(asked, 1, "{name} asks once in Ask mode");
+            assert!(!response.ok, "{name} must not run when denied");
+            assert_eq!(
+                response.error.as_ref().unwrap().code,
+                "approval_denied",
+                "{name} reports the denial honestly"
+            );
+        }
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    fn computer_use_observation_needs_no_card() {
+        let root = temp_root();
+        let mut asked = 0usize;
+        let response = execute_tool_with(
+            &policy(ToolMode::Ask, Some(&root)),
+            &tool("list_open_windows", json!({ "limit": 5 })),
+            &mut ApprovedScope::default(),
+            |_| {
+                asked += 1;
+                ApprovalDecision::Denied
+            },
+        );
+        assert_eq!(asked, 0, "observation never raises a card");
+        assert!(response.ok, "listing windows answers: {:?}", response.error);
+        assert!(response.data.unwrap()["windows"].is_array());
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
     fn workspace_mode_allows_inside_and_requires_approval_outside() {
         let root = temp_root();
         let inside = root.join("inside.txt");
@@ -4873,6 +6225,7 @@ mod tests {
             &ToolRequest {
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
                 tool: "read_file".into(),
                 args: json!({ "path": inside.to_string_lossy() }),
             },
@@ -4887,6 +6240,7 @@ mod tests {
             &ToolRequest {
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
                 tool: "read_file".into(),
                 args: json!({ "path": outside.to_string_lossy() }),
             },
@@ -4917,6 +6271,7 @@ mod tests {
             &ToolRequest {
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
                 tool: "run_shell".into(),
                 args: json!({}),
             },
@@ -4931,6 +6286,7 @@ mod tests {
             &ToolRequest {
                 operation_id: None,
                 chat_id: None,
+                task_id: None,
                 tool: "read_file".into(),
                 args: json!({}),
             },
@@ -4961,6 +6317,7 @@ mod tests {
                 &ToolRequest {
                     operation_id: Some("turn-forged".into()),
                     chat_id: None,
+                task_id: None,
                     tool: name.into(),
                     args: json!({ "path": "C:\\temp" }),
                 },
@@ -5003,6 +6360,7 @@ mod tests {
         ToolRequest {
             operation_id: None,
             chat_id: None,
+                task_id: None,
             tool: tool.into(),
             args,
         }
@@ -5012,6 +6370,17 @@ mod tests {
         ToolRequest {
             operation_id: Some("turn-chat".into()),
             chat_id: Some(chat.into()),
+            task_id: None,
+            tool: tool.into(),
+            args,
+        }
+    }
+
+    fn task_tool(tool: &str, args: Value, chat: &str, task: &str) -> ToolRequest {
+        ToolRequest {
+            operation_id: Some("turn-task".into()),
+            chat_id: Some(chat.into()),
+            task_id: Some(task.into()),
             tool: tool.into(),
             args,
         }
@@ -5271,6 +6640,187 @@ mod tests {
         assert!(response.ok);
         assert_eq!(delete_prompts, 1);
 
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    fn one_allow_once_covers_the_whole_computer_task_without_reasking() {
+        let policy = policy(ToolMode::Ask, None);
+        let mut scope = ApprovedScope::default();
+        let prompt_for = |tool: &str, action: &'static str, scope_name: &str, task: &str| {
+            let mut prompt = make_prompt(
+                &policy,
+                tool,
+                PromptSpec {
+                    action,
+                    scope_path: "C:\\work".into(),
+                    scope_name: scope_name.into(),
+                    summary: "x".into(),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                "op",
+            );
+            prompt.chat_id = "chat-a".into();
+            prompt.task_id = task.into();
+            prompt
+        };
+
+        // Approving one mouse click for this task covers the keyboard,
+        // screenshot and window actions the same task needs in the same app.
+        let click = prompt_for("mouse_click", "mouse_click", "Chrome", "task-1");
+        scope
+            .remember(&policy, &click, ApprovalDecision::Once)
+            .expect("remember task grant");
+        assert!(scope.task_grant_covers(&policy, &prompt_for("keyboard_type", "keyboard_type", "Chrome", "task-1")));
+        assert!(scope.task_grant_covers(&policy, &prompt_for("capture_screen", "screen_capture", "Chrome", "task-1")));
+        assert!(scope.task_grant_covers(&policy, &prompt_for("mouse_scroll", "mouse_scroll", "Chrome", "task-1")));
+
+        // A different task and a different application are new decisions.
+        assert!(!scope.task_grant_covers(&policy, &prompt_for("keyboard_type", "keyboard_type", "Chrome", "task-2")));
+        assert!(!scope.task_grant_covers(&policy, &prompt_for("keyboard_type", "keyboard_type", "Notepad", "task-1")));
+
+        // Revoking at task end (or Stop) ends the grouped approval.
+        scope.revoke_task_grants("task-1");
+        assert!(!scope.task_grant_covers(&policy, &prompt_for("keyboard_type", "keyboard_type", "Chrome", "task-1")));
+    }
+
+    #[test]
+    fn grouped_file_approval_covers_the_workspace_but_never_delete_or_another_task() {
+        let root = temp_root();
+        let first = root.join("a.txt");
+        let second = root.join("b.txt");
+        let outside = temp_root().join("outside.txt");
+        write(&first, b"a");
+        write(&second, b"b");
+        write(&outside, b"out");
+        let policy = policy(ToolMode::Ask, Some(&root));
+        let mut scope = ApprovedScope::default();
+        let mut asked = 0usize;
+
+        let read_first = task_tool(
+            "read_file",
+            json!({ "path": first.to_string_lossy() }),
+            "chat-a",
+            "task-files",
+        );
+        let response = execute_tool_with(&policy, &read_first, &mut scope, |_| {
+            asked += 1;
+            ApprovalDecision::Once
+        });
+        assert!(response.ok);
+        assert_eq!(asked, 1);
+
+        // Same task, declared workspace: another read and a write proceed
+        // without another card.
+        for request in [
+            task_tool("read_file", json!({ "path": second.to_string_lossy() }), "chat-a", "task-files"),
+            task_tool(
+                "write_file",
+                json!({ "path": root.join("c.txt").to_string_lossy(), "content": "c" }),
+                "chat-a",
+                "task-files",
+            ),
+        ] {
+            let response = execute_tool_with(&policy, &request, &mut scope, |_| {
+                asked += 1;
+                ApprovalDecision::Denied
+            });
+            assert!(response.ok, "covered task operation runs without asking");
+        }
+        assert_eq!(asked, 1, "the grouped file approval covered the task");
+        assert_eq!(fs::read_to_string(root.join("c.txt")).expect("read c"), "c");
+
+        // Outside the approved workspace, and in another task, ask again.
+        for request in [
+            task_tool("read_file", json!({ "path": outside.to_string_lossy() }), "chat-a", "task-files"),
+            task_tool("read_file", json!({ "path": first.to_string_lossy() }), "chat-a", "task-other"),
+        ] {
+            let mut extra = 0usize;
+            let denied = execute_tool_with(&policy, &request, &mut scope, |_| {
+                extra += 1;
+                ApprovalDecision::Denied
+            });
+            assert!(!denied.ok, "an uncovered operation does not run");
+            assert_eq!(extra, 1, "an uncovered operation asks");
+        }
+
+        // Deletion is its own explicit scope, never inherited from a read.
+        let delete = task_tool(
+            "delete_path",
+            json!({ "path": first.to_string_lossy() }),
+            "chat-a",
+            "task-files",
+        );
+        let mut delete_asked = 0usize;
+        let denied = execute_tool_with(&policy, &delete, &mut scope, |_| {
+            delete_asked += 1;
+            ApprovalDecision::Denied
+        });
+        assert!(!denied.ok);
+        assert_eq!(delete_asked, 1);
+        assert!(first.exists(), "a denied delete never reaches the executor");
+
+        fs::remove_dir_all(&root).expect("remove test root");
+        let _ = fs::remove_dir_all(outside.parent().expect("outside parent"));
+    }
+
+    #[test]
+    fn a_preregistered_grouped_grant_covers_the_task_scope_only() {
+        let root = temp_root();
+        let policy = policy(ToolMode::Ask, Some(&root));
+        let mut scope = ApprovedScope::default();
+        scope.grant_task_categories(
+            &policy,
+            "chat-a",
+            "turn-1",
+            &["computer".to_string(), "files".to_string()],
+            &["Chrome".to_string()],
+            &[root.to_string_lossy().into_owned()],
+        );
+        let prompt_for = |tool: &str, action: &'static str, scope_name: &str, scope_path: &str, task: &str| {
+            let mut prompt = make_prompt(
+                &policy,
+                tool,
+                PromptSpec {
+                    action,
+                    scope_path: scope_path.to_string(),
+                    scope_name: scope_name.into(),
+                    summary: "x".into(),
+                    command: None,
+                    details: Vec::new(),
+                    destructive: false,
+                },
+                "op",
+            );
+            prompt.chat_id = "chat-a".into();
+            prompt.task_id = task.into();
+            prompt
+        };
+        let inside = path_text(&root.join("a.txt"));
+        assert!(scope.task_grant_covers(
+            &policy,
+            &prompt_for("keyboard_type", "keyboard_type", "Chrome", &inside, "turn-1")
+        ));
+        assert!(scope.task_grant_covers(
+            &policy,
+            &prompt_for("read_file", "contents", "a.txt", &inside, "turn-1")
+        ));
+        // Another task, another app, and a path outside the approved roots
+        // are all new decisions.
+        assert!(!scope.task_grant_covers(
+            &policy,
+            &prompt_for("keyboard_type", "keyboard_type", "Chrome", &inside, "turn-2")
+        ));
+        assert!(!scope.task_grant_covers(
+            &policy,
+            &prompt_for("keyboard_type", "keyboard_type", "Notepad", &inside, "turn-1")
+        ));
+        assert!(!scope.task_grant_covers(
+            &policy,
+            &prompt_for("read_file", "contents", "a.txt", "C:\\outside\\a.txt", "turn-1")
+        ));
         fs::remove_dir_all(root).expect("remove test root");
     }
 
@@ -6615,6 +8165,7 @@ mod tests {
             command: Some(path_text(&executable)),
             details: Vec::new(),
             chat_id: "chat-a".into(),
+            task_id: "task-a".into(),
             can_persist: false,
             expires_at: 0,
         };
@@ -7154,6 +8705,7 @@ mod tests {
         let request = ToolRequest {
             operation_id: Some("turn-stop".into()),
             chat_id: None,
+                task_id: None,
             tool: "start_command".into(),
             args: json!({ "command": "Start-Sleep -Seconds 30", "shell": "powershell" }),
         };

@@ -459,7 +459,9 @@ test("the saved handoff is part of the first request and is restored after reloa
 
   assert.match(chat, /isContextHandoffContent\(message\.content\)/);
   assert.match(chat, /const baseMessages = retryHistory \?\? \[\.\.\.messages, userMsg\]/);
-  assert.match(chat, /const history = requestHistory\(baseMessages\)\.slice\(-40\)/);
+  assert.match(chat, /const history = isGreetingOnlyRequest\(text\)/);
+  assert.match(chat, /requestHistory\(\[userMsg\]\)\.slice\(-40\)/, "a greeting-only turn sends just the current message");
+  assert.match(chat, /requestHistory\(baseMessages\)\.slice\(-40\)/);
   assert.match(chat, /messages: history,/);
   assert.match(chat, /content: handoff\.content,/);
 });

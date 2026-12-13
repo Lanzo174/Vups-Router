@@ -309,7 +309,8 @@ test("a permission card that belongs to a stopped or foreign turn is denied nati
   assert.ok(listenerEnd > listenerAt, "the approval listener is one effect body");
   const listener = chatPageSource.slice(listenerAt, listenerEnd);
   assert.match(listener, /const activeOperation = streamingIdRef\.current;/);
-  assert.match(listener, /if \(!activeOperation \|\| \(prompt\.operationId && prompt\.operationId !== activeOperation\)\)/);
+  assert.match(listener, /const isDurableOperation =[\s\S]{0,200}?activeOperationIdsRef\.current\?\.has\(prompt\.operationId\)/);
+  assert.match(listener, /if \(!isDurableOperation && \(!activeOperation \|\| \(prompt\.operationId && prompt\.operationId !== activeOperation\)\)\)/);
   assert.match(listener, /respondDesktopToolApproval\(prompt\.requestId, "deny"\)/);
 });
 

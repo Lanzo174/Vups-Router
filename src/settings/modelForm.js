@@ -50,5 +50,8 @@ export function buildProviderSavePayload({ form, providerId, selectedModels = []
     payload.authMode = form?.authMode || "pat";
     payload.openapiBaseUrl = String(form?.openapiBaseUrl || "").trim();
   }
+  if (payload.providerType === "cloudflare_workers_ai") {
+    payload.accountId = String(form?.accountId || "").trim();
+  }
   return payload;
 }

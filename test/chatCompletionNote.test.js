@@ -46,8 +46,10 @@ test("terminal settlement re-reads the durable answer before fencing the turn", 
   assert.match(settle, /record\.state !== \"completed\"/);
   assert.match(settle, /conversationId = String\(record\.conversationId \|\| run\.conversationId \|\| conversationId \|\| \"\"\)/,
     "the authoritative read can supply the conversation binding");
-  assert.match(settle, /if \(!answer && conversationId\)/,
-    "a terminal task with metadata-only output reconciles the saved conversation");
+  assert.match(settle, /if \(conversationId\) \{\s*try \{\s*const conversation = await getConversation\(conversationId\)/,
+    "a terminal task always reconciles the saved conversation (text and images) before settling");
+  assert.doesNotMatch(settle, /if \(!answer && conversationId\)/,
+    "fetching only when the text is empty was why persisted images needed a refresh");
 });
 
 test("active tasks keep an authoritative detail fallback when events are missed", () => {
@@ -76,12 +78,14 @@ test("a run that has not answered keeps its card, so the answer can be read agai
 });
 
 test("the card still offers what a reader needs while a run is working", () => {
-  assert.match(taskPanel, /className="vr-task-status"/, "the live status line stays");
-  assert.match(taskPanel, /plan/, "the plan progress stays");
-  assert.match(taskPanel, /Execution details/, "the execution details stay");
-  assert.match(taskPanel, /onRefresh/, "the re-read control stays");
-  assert.match(taskPanel, /onCancel/, "cancellation stays");
+  // ThoughtLine is the only visible activity indicator; the panel keeps only
+  // functional surfaces (real errors, Resume). Status lines, plan counters,
+  // execution details, Stop and Re-read no longer render in chat.
+  assert.doesNotMatch(taskPanel, /vr-task-status/, "no status line beside ThoughtLine");
+  assert.doesNotMatch(taskPanel, /Execution details/, "no execution-details block");
+  assert.doesNotMatch(taskPanel, /Re-read/, "no standalone Re-read control");
   assert.match(taskPanel, /onResume/, "resuming stays");
+  assert.match(taskPanel, /vr-inline-error/, "real errors still surface here");
 });
 
 test("a failed or cancelled run still says so", () => {

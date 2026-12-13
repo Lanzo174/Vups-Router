@@ -191,17 +191,25 @@ export default function DesktopSidebar({
     ? Math.min(100, Math.round((usage.dailyUsed / usage.dailyQuota) * 100))
     : 0;
   const connectionLabel = !connectivity.online
-    ? "Offline · local only"
+    ? connectivity.reason === "navigator"
+      ? "Offline · no connection"
+      : "Backend unreachable"
     : authStatus === "local"
       ? "Online · local profile"
-      : connectivity.checking
+      : connectivity.checking || connectivity.backendReachable == null
         ? "Checking…"
-        : "Online";
+        : connectivity.providerReachable === false
+          ? "AI provider unreachable"
+          : "Online";
   const connectionTitle = !connectivity.online
-    ? "Offline. Installed local models and Local Chats keep working; cloud features are unavailable until the connection returns."
+    ? connectivity.reason === "navigator"
+      ? "No network connection. Installed local models and Local Chats keep working; cloud features return when the connection does."
+      : "The VupsRouter backend cannot be reached right now. Local models keep working, and the app reconnects automatically when the backend answers again."
     : authStatus === "local"
       ? "Connected, but this is a device-local profile. Sign in to use cloud models and sync."
-      : "Connected to VupsRouter.";
+      : connectivity.providerReachable === false
+        ? "Connected to the VupsRouter backend, but the configured AI provider is not answering. Local models keep working."
+        : "Connected to VupsRouter.";
 
   const taskHref = id => {
     const params = new URLSearchParams(searchParams);

@@ -140,10 +140,10 @@ test("the chat model picker is untouched", () => {
   assert.ok(!/Test All|Select All|MODEL_CHECK/.test(picker), "the composer knows nothing about the library");
 });
 
-test("the run still tries one model at a time, with a depth of 32", () => {
+test("the run still tries one model at a time, with no artificial depth cap", () => {
   assert.match(serverOrchestrator, /for \(let index = 0; index < working\.length; index \+= 1\)/);
   assert.match(serverOrchestrator, /const candidates = withImages/);
-  assert.match(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
+  assert.doesNotMatch(serverOrchestrator, /Math\.min\(COMBO_MAX_WORKING_MODELS, Number\(settings\.maxWorkingModels\)/);
   assert.match(serverConfig, /export const COMBO_MAX_WORKING_MODELS = 32;/);
 });
 

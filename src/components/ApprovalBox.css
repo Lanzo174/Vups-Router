@@ -1,0 +1,222 @@
+/* Approval Box — standalone Codex-like dark confirmation card.
+   Self-contained: every color/shape below is component-scoped. The caller
+   owns placement; this stylesheet never positions the card. */
+.vr-approval-box {
+  --approval-bg: #212121;
+  --approval-border: #333333;
+  --approval-command-bg: #161616;
+  --approval-text: #ececec;
+  --approval-muted: #9b9b9b;
+  --approval-row-hover: #2f2f2f;
+  --approval-primary-bg: #ffffff;
+  --approval-primary-text: #0d0d0d;
+  --approval-secondary-border: #3d3d3d;
+  --approval-add: #3fb950;
+  --approval-remove: #f85149;
+
+  width: 100%;
+  max-width: 560px;
+  padding: 16px;
+  border: 1px solid var(--approval-border);
+  border-radius: 16px;
+  background: var(--approval-bg);
+  color: var(--approval-text);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.vr-approval-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--approval-text);
+}
+
+.vr-approval-reason {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--approval-muted);
+}
+
+.vr-approval-command {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--approval-command-bg);
+  overflow-x: auto;
+}
+
+.vr-approval-command-prompt {
+  flex: none;
+  color: var(--approval-muted);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 13px;
+  user-select: none;
+}
+
+.vr-approval-command code {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 13px;
+  color: var(--approval-text);
+  white-space: nowrap;
+}
+
+.vr-approval-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.vr-approval-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--approval-text);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vr-approval-option:hover:not(:disabled) {
+  background: var(--approval-row-hover);
+}
+
+.vr-approval-option:focus-visible {
+  outline: 2px solid var(--approval-text);
+  outline-offset: 1px;
+}
+
+.vr-approval-option--selected {
+  background: var(--approval-row-hover);
+  border-color: var(--approval-border);
+}
+
+.vr-approval-option:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.vr-approval-option-key {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.08);
+  color: var(--approval-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vr-approval-option--selected .vr-approval-option-key {
+  background: var(--approval-text);
+  color: var(--approval-bg);
+}
+
+.vr-approval-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.vr-approval-instruction {
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--approval-border);
+  border-radius: 10px;
+  background: var(--approval-command-bg);
+  color: var(--approval-text);
+  font: inherit;
+  font-size: 14px;
+  resize: vertical;
+  outline: none;
+}
+
+.vr-approval-instruction:focus {
+  border-color: var(--approval-muted);
+}
+
+.vr-approval-instruction::placeholder {
+  color: var(--approval-muted);
+}
+
+.vr-approval-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.vr-approval-skip {
+  padding: 8px 16px;
+  border: 1px solid var(--approval-secondary-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--approval-text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.vr-approval-skip:hover:not(:disabled) {
+  background: var(--approval-row-hover);
+}
+
+.vr-approval-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--approval-primary-bg);
+  color: var(--approval-primary-text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vr-approval-submit:hover:not(:disabled) {
+  background: #e6e6e6;
+}
+
+.vr-approval-submit:disabled,
+.vr-approval-skip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.vr-approval-submit:focus-visible,
+.vr-approval-skip:focus-visible {
+  outline: 2px solid var(--approval-text);
+  outline-offset: 2px;
+}
+
+.vr-approval-enter-key {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vr-approval-box {
+    scroll-behavior: auto;
+  }
+}

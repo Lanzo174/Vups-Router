@@ -80,9 +80,9 @@
 }
 
 .vr-activity[data-active] .vr-activity__thought {
-  /* The live status must remain readable on both palettes. The accent is
-     reserved for the glyph; the label follows the theme's primary ink. */
-  color: var(--text);
+  /* ThoughtLine ink is explicitly white (see AgentActivity.jsx); this rule
+     keeps any inherited parent color from overriding it to dark. */
+  color: #ffffff;
 }
 
 .vr-activity__dot {

@@ -14,7 +14,7 @@
 
 import { extractFolderPath } from "../desktop/workspaceRequest.js";
 
-/** Tools that start a program or change what is on disk. */
+/** Tools that start a program or change what is on disk or on screen. */
 export const EXECUTION_TOOLS = Object.freeze([
   "open_terminal",
   "run_command",
@@ -26,7 +26,39 @@ export const EXECUTION_TOOLS = Object.freeze([
   "append_file",
   "edit_file",
   "delete_path",
-  "create_directory"
+  "create_directory",
+  // Computer use input acts on the desktop; observation tools
+  // (capture_screen, list_open_windows, inspect_*, get_active_window,
+  // get_application_status) remain eligible for inspect intent.
+  "mouse_click",
+  "mouse_double_click",
+  "mouse_move",
+  "mouse_drag",
+  "mouse_scroll",
+  "keyboard_type",
+  "keyboard_press",
+  "keyboard_hotkey",
+  "keyboard_shortcuts",
+  "focus_window",
+  "minimize_window",
+  "maximize_window",
+  "restore_window",
+  "close_window",
+  "launch_application",
+  "open_application",
+  "switch_application",
+  "clipboard_read",
+  "clipboard_write",
+  "mouse_down",
+  "mouse_up",
+  "keyboard_down",
+  "keyboard_up",
+  "ui_automation_invoke",
+  "ui_automation_set_text",
+  // Generation spends a configured provider and creates an artifact; it is
+  // never part of an inspect-only turn. ask_user, web_search and
+  // search_images stay observation-eligible (public, read-only).
+  "generate_image"
 ]);
 
 const EXECUTION_TOOL_SET = new Set(EXECUTION_TOOLS);
@@ -35,6 +67,16 @@ const EXECUTION_TOOL_SET = new Set(EXECUTION_TOOLS);
 // string must be the greeting, so "hi, open notepad" is not small talk.
 const SMALL_TALK =
   /^(?:(?:hi+|hey+|helo+|hello+|yo+)(?:\s+(?:there|all|everyone|guys))?|how\s+are\s+(?:you|things|it\s+going)|hola|ola|howdy|sup|good\s+(?:morning|afternoon|evening|night)|gm|gn|thanks?|thank\s+you|thx|ty|ok(?:ay)?|sure|yeah|yep|nope|yes|no|bye+|goodbye|later|test(?:ing)?|ping|who\s+are\s+you|what\s+can\s+you\s+do|help|please|go\s+ahead|appreciate\s+it)\b[\s!.?,]*$/i;
+
+// The whole message is only a greeting. Such turns answer the greeting
+// itself; prior conversation is not context for them (mirrors the backend).
+const GREETING_ONLY =
+  /^(?:(?:hi+|hey+|helo+|hello+|yo+)(?:\s+(?:there|all|everyone|guys))?|hola|ola|howdy|sup|good\s+(?:morning|afternoon|evening|night)|gm|gn|bye+|goodbye)\b[\s!.?,]*$/i;
+
+export function isGreetingOnlyRequest(text) {
+  const request = String(text || "").trim();
+  return request.length > 0 && GREETING_ONLY.test(request);
+}
 
 // A question or an explanation. These are answered with words; they are not a
 // instruction to touch the machine.
@@ -55,6 +97,9 @@ const DISK_TARGET =
 
 function hasDiskTarget(text) {
   if (extractFolderPath(text)) return true;
+  // A named file ("notes.txt", "README.md") is a disk target even without a
+  // folder word: generating code *into* it is an action, not chat.
+  if (/\b[\w][\w.-]*\.[a-z0-9]{1,12}\b/i.test(text)) return true;
   return DISK_TARGET.test(text);
 }
 
@@ -67,7 +112,29 @@ export function classifyRequestIntent(text) {
   if (!request) return "none";
   if (SMALL_TALK.test(request)) return "none";
   const target = hasDiskTarget(request);
-  if (QUESTION_OR_EXPLANATION.test(request)) return target ? "inspect" : "none";
+  // Questions about the screen/windows/apps are inspection, same as disk
+  // questions (mirrors the backend classifier so both gates agree).
+  const screenTarget = /\b(?:screen|windows?|apps?|applications?|installed|running|visible)\b/i.test(request);
+  const interrogative =
+    QUESTION_OR_EXPLANATION.test(request) ||
+    /^(?:is|are|does|do|did)\b/i.test(request);
+  if (interrogative) return target || screenTarget ? "inspect" : "none";
+  // An imperative screenshot request is desktop work even when it starts with
+  // "give me" / "show me", which the code-generation rule would otherwise
+  // classify as ordinary chat/code.
+  const screenAction =
+    /(?:^|[,;]\s*|\bthen\s+|\band\s+|\bplease\s+)(?:give|show|take|capture|grab|get)\s+(?:me\s+)?(?:a\s+|the\s+)?(?:screenshot|screen\s*shot)\b|\b(?:screenshot\s+of|capture\s+(?:the\s+)?(?:screen|window|page)|take\s+(?:a\s+)?picture\s+of\s+(?:the\s+)?(?:screen|window))\b/i.test(request);
+  if (screenAction) return "action";
+  // Explicit image generation/search is an action request even though it
+  // starts with a code-generation verb ("generate…", "show me a picture…").
+  const imageAction =
+    /\b(?:generate|create|draw|make|design|render|produce)\b[^.]*\b(?:images?|picture|pictures|photo|photos|illustration|artwork)\b/i.test(request) ||
+    // A realism demand ("look like a real one", "photorealistic") names a
+    // picture without the word "image"; it must keep generate_image eligible
+    // instead of classifying as ordinary chat with no tools at all.
+    /\b(?:generate|create|draw|make|design|render|produce)\b[^.]*\b(?:photorealistic|realistic|lifelike|look(?:s|ing)?\s+like\s+(?:an?\s+)?real|real\s+one|real[- ]life)\b/i.test(request) ||
+    /\b(?:find|search|look\s+for|show\s+me|get\s+me|give\s+me|bring\s+me|need|want)\b[^.]*\b(?:images?|pictures?|photos?)\b/i.test(request);
+  if (imageAction) return "action";
   if (CODE_GENERATION.test(request)) return target ? "action" : "none";
   return "action";
 }
@@ -81,6 +148,9 @@ export function requestAllowsTools(text) {
 export function toolAllowedForRequest(tool, text) {
   const intent = classifyRequestIntent(text);
   if (intent === "none") return false;
+  // Asking the user to resolve an ambiguity is always legitimate once the
+  // turn is a real request; it executes nothing on the machine.
+  if (tool === "ask_user") return true;
   if (intent === "inspect") return !EXECUTION_TOOL_SET.has(String(tool || ""));
   return true;
 }

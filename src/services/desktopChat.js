@@ -1,20 +1,109 @@
-import { apiClient } from "./api.js";
+import { apiClient, generateImage, searchImages as searchImagesApi, searchWeb as searchWebApi } from "./api.js";
+import { classifyAmbiguousRequest } from "../chat/ambiguity.js";
+import { classifyImageRequest } from "../chat/searchIntent.js";
 import { toRequestMessages } from "./chat.js";
 import { matchLocalFileTask } from "./localFileTask.js";
 import { toolAllowedForRequest, toolCallSignature, toolDenial } from "../localai/intentGate.js";
-import { matchDesktopIntents } from "../localai/localAgent.js";
+import { matchDesktopIntents, splitClauses } from "../localai/localAgent.js";
 import { formatBytes } from "../chat/attachments.js";
 import {
   cancelDesktopToolApprovals,
   cancelDesktopToolOperation,
   desktopToolLabel,
+  desktopToolNames,
   executeDesktopTool,
+  grantDesktopTask,
   isWorkspaceMutatingTool
 } from "../native/desktopTools.js";
+import { CoreBrainError, runCoreBrain } from "../../.ref-backend/src/agent/coreBrain.js";
+
+const KNOWN_APP_NAMES = [
+  "Chrome", "Notepad", "Calculator", "ChatGPT", "File Explorer", "Explorer",
+  "VS Code", "Visual Studio Code", "Edge", "Firefox", "Terminal", "PowerShell"
+];
+
+/**
+ * The permission scope a request predictably needs, before any tool runs.
+ * Destructive actions are deliberately NOT predicted: deletions and
+ * overwrites always ask for their exact target at execution time.
+ */
+export function predictPermissionScope(rawText, { workspacePath = "" } = {}) {
+  const text = String(rawText || "");
+  const categories = [];
+  const apps = KNOWN_APP_NAMES
+    .filter(app => new RegExp(`\\b${app.replace(/\s+/g, "\\s+")}\\b`, "i").test(text))
+    .map(app => app.toLowerCase());
+  const wantsComputer =
+    apps.length > 0 ||
+    /\b(launch|open|start|click|type|press|screenshot|capture|window|tab|scroll|drag|focus|switch|keyboard|mouse)\b/i.test(text);
+  if (wantsComputer) categories.push("computer");
+  const wantsFiles = /\b(file|folder|directory|workspace|save|write|read|create|edit|document|move|copy|rename)\b/i.test(text);
+  if (wantsFiles && workspacePath) categories.push("files");
+  return {
+    categories,
+    apps,
+    paths: wantsFiles && workspacePath ? [workspacePath] : []
+  };
+}
+
+/** Server-executed tools: handled by this module (or the backend worker),
+ * never sent to the native Windows bridge. */
+export const SERVER_TOOL_NAMES = Object.freeze(["ask_user", "web_search", "search_images", "generate_image"]);
+
+// The shared Core Brain validates calls against this registry; the native
+// broker remains the permission and execution authority for native names.
+const SERVER_TOOL_DEFINITIONS = [
+  {
+    name: "ask_user",
+    description: "Ask the user one question you cannot answer yourself, then stop. Use only when a real decision or missing detail blocks the work.",
+    properties: {
+      question: { type: "string" },
+      options: { type: "array", items: { type: "string" } }
+    }
+  },
+  {
+    name: "web_search",
+    description: "Search the public web for current or external facts and cite source URLs.",
+    properties: {
+      query: { type: "string" },
+      limit: { type: "integer" },
+      providers: { type: "array", items: { type: "string" } }
+    }
+  },
+  {
+    name: "search_images",
+    description: "Search the public web for real existing images; previews display inline in chat with source pages.",
+    properties: {
+      query: { type: "string" },
+      limit: { type: "integer" },
+      providers: { type: "array", items: { type: "string" } }
+    }
+  },
+  {
+    name: "generate_image",
+    description: "Generate a brand-new AI image from a prompt with the configured image model.",
+    properties: { prompt: { type: "string" } }
+  }
+];
+
+const DESKTOP_TOOL_REGISTRY = Object.freeze([
+  ...desktopToolNames().map(name => ({
+    type: "function",
+    function: { name, description: desktopToolLabel(name), parameters: { type: "object", properties: {} } }
+  })),
+  ...SERVER_TOOL_DEFINITIONS.map(definition => ({
+    type: "function",
+    function: {
+      name: definition.name,
+      description: definition.description,
+      parameters: { type: "object", properties: definition.properties }
+    }
+  }))
+]);
 
 // Development work needs more rounds than a folder question: inspect, read,
 // edit, run tests, read the failure, fix it, rerun. Each round is still bounded.
-const MAX_STEPS = 12;
+const MAX_STEPS = 200;
 const MAX_CALLS_PER_STEP = 6;
 // The room a tool result gets, measured on the encoded object. The server
 // refuses a tool message over 20 000 characters, so this stays inside it.
@@ -121,7 +210,7 @@ export function requestError(error) {
   const serverCode = typeof data?.code === "string" && data.code.trim() ? data.code.trim() : "";
   const transportCode =
     typeof error?.code === "string" && error.code && !error.code.startsWith("ERR_") ? error.code : "";
-  return new DesktopChatError(
+  const failure = new DesktopChatError(
     data?.message || error?.message || "The desktop tool request failed.",
     routeMissing
       ? "desktop_tools_unavailable"
@@ -130,19 +219,55 @@ export function requestError(error) {
         : serverCode || transportCode || "desktop_chat_failed",
     status
   );
+  // The server names the model it actually ran (an alias may hide another
+  // model behind it); keep that name on the error so the failure card shows
+  // the real model instead of a fallback label.
+  if (typeof data?.model === "string" && data.model.trim()) failure.model = data.model.trim();
+  return failure;
 }
 
-// A tool round has no client-side side effects until its response arrives, so
-// re-asking after a transient server answer cannot run a file operation twice.
-// A lost response stays ambiguous for that reason too: the tool calls it may
-// have contained were never executed, so nothing is duplicated by retrying.
-const RETRY_DELAYS_MS = [350, 900];
+// Five attempts total (initial try + four retries) with bounded backoff.
+// A round has no client-side side effects until its response arrives, so
+// re-asking after a transient answer cannot run a file operation twice.
+const RETRY_DELAYS_MS = [350, 900, 1800, 3600];
+const RETRYABLE_CODES = new Set([
+  "empty_response",
+  "empty_stream",
+  "network_error",
+  "timeout",
+  "provider_unavailable",
+  "upstream_unavailable",
+  "rate_limited",
+  "rate_limit_error",
+  "rate_limit_requests",
+  "rate_limit_tokens",
+  "ambiguous_rate_limit",
+  "shared_model_rate_limited",
+  "vups_rate_limited",
+  "vups_token_rate_limited",
+  "concurrency_limit",
+  "run_busy"
+]);
+
+// Permanent quota exhaustion is never retried five times: the account will
+// not recover inside this turn, and the error card already offers a model
+// switch that resumes with completed steps preserved.
+const PERMANENT_QUOTA_CODES = new Set([
+  "quota_exhausted",
+  "insufficient_quota",
+  "insufficient_credits",
+  "daily_quota_exceeded",
+  "free_quota_exhausted",
+  "vups_quota_exhausted"
+]);
 
 function retryableDesktopFailure(failure) {
   if (!failure) return false;
+  if (PERMANENT_QUOTA_CODES.has(failure.code)) return false;
+  if (RETRYABLE_CODES.has(failure.code)) return true;
   if (failure.status === null) return true;
   if (failure.status === 409) return true;
-  if (failure.status === 429) return failure.code === "concurrency_limit" || failure.code === "run_busy";
+  if (failure.status === 429) return true;
   return failure.status === 500 || failure.status === 502 || failure.status === 503 || failure.status === 504;
 }
 
@@ -212,25 +337,39 @@ function connectionProgressReporter(onProgress) {
   };
 }
 
-async function postDesktopToolRound(body, { signal, onConnection } = {}) {
+async function postDesktopToolRound(body, { signal, onConnection, onRetryStatus, maxAttempts } = {}) {
+  const delays = maxAttempts != null
+    ? RETRY_DELAYS_MS.slice(0, Math.max(0, Math.floor(maxAttempts) - 1))
+    : RETRY_DELAYS_MS;
   let lastFailure = null;
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  let lastKind = "model";
+  let retried = false;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
     try {
       const response = await apiClient.post("/chat/desktop-tools", body, { signal, timeout: 0 });
       onConnection?.recovered();
+      if (retried) onRetryStatus?.({ kind: lastKind, phase: "restored" });
       return response.data;
     } catch (error) {
       if (signal?.aborted) throw abortError();
       const failure = requestError(error);
       lastFailure = failure;
-      if (attempt >= RETRY_DELAYS_MS.length || !retryableDesktopFailure(failure)) {
+      lastKind = failure.status === null ? "network" : "model";
+      if (attempt >= delays.length || !retryableDesktopFailure(failure)) {
         // Only a round this app already announced as retrying owes a closing
         // line; a rejection that stopped the turn at once is the error card's.
         onConnection?.gaveUp();
+        if (retried) onRetryStatus?.({ kind: lastKind, attempt: 5, max: 5, phase: "failed" });
         throw failure;
       }
+      retried = true;
       onConnection?.dropped(failure.status === null ? "network" : "server");
-      await waitForRetry(RETRY_DELAYS_MS[attempt], signal);
+      onRetryStatus?.({ kind: lastKind, attempt: attempt + 2, max: 5, phase: "retrying" });
+      const retryAfterSeconds = Number(error?.response?.headers?.["retry-after"]);
+      const advertised = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.min(60000, retryAfterSeconds * 1000)
+        : 0;
+      await waitForRetry(Math.max(delays[attempt], advertised), signal);
     }
   }
   throw lastFailure;
@@ -717,6 +856,56 @@ export function localFilesystemSummary(steps = []) {
   return lines.filter(Boolean).join("\n\n");
 }
 
+/** Images completed during this turn (screenshots, searched previews,
+ * generated images), as chat image attachments. */
+export function collectScreenshotImages(steps = []) {
+  const images = [];
+  for (const step of steps) {
+    if (step?.tool === "search_images" && Array.isArray(step?.data?.images)) {
+      for (const image of step.data.images) {
+        if (typeof image?.dataUrl !== "string" || !image.dataUrl.startsWith("data:image/")) continue;
+        images.push({
+          dataUrl: image.dataUrl,
+          mimeType: image.mimeType || "image/jpeg",
+          name: image.name || image.title || "image.jpg",
+          width: image.width || 0,
+          height: image.height || 0,
+          path: typeof image.path === "string" ? image.path : "",
+          sha256: typeof image.sha256 === "string" ? image.sha256 : "",
+          imageUrl: typeof image.imageUrl === "string" ? image.imageUrl : "",
+          pageUrl: typeof image.pageUrl === "string" ? image.pageUrl : "",
+          provider: typeof image.provider === "string" ? image.provider : ""
+        });
+      }
+      continue;
+    }
+    if (step?.tool === "generate_image" && typeof step?.data?.image === "string" && step.data.image.startsWith("data:image/")) {
+      images.push({
+        dataUrl: step.data.image,
+        mimeType: step.data.mimeType || "image/png",
+        name: "generated-image.png",
+        width: 0,
+        height: 0,
+        path: "",
+        sha256: typeof step.data.sha256 === "string" ? step.data.sha256 : ""
+      });
+      continue;
+    }
+    const dataUrl = step?.tool === "capture_screen" ? step?.data?.dataUrl : null;
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) continue;
+    images.push({
+      dataUrl,
+      mimeType: step.data.mimeType || "image/jpeg",
+      name: step.data.screenshotId ? `${step.data.screenshotId}.jpg` : "screenshot.jpg",
+      width: step.data.width || 0,
+      height: step.data.height || 0,
+      path: typeof step.data.path === "string" ? step.data.path : "",
+      sha256: typeof step.data.sha256 === "string" ? step.data.sha256 : ""
+    });
+  }
+  return images.slice(0, 20);
+}
+
 function attachLocalResults(error, steps) {
   const summary = localFilesystemSummary(steps);
   error.toolSteps = steps;
@@ -766,7 +955,17 @@ async function runLocalTool(
   // A stop during a native call must not be followed by feeding its result
   // back to the model or starting the next call in the same batch.
   if (signal?.aborted) throw abortError();
-  if (result?.ok) {
+  // A capture that succeeded as a file but produced no inline bytes has NOT
+  // been delivered to the chat. Say so in the step row instead of letting
+  // the model report a path as if the image were visible.
+  const screenshotEncodingFailed =
+    tool === "capture_screen" && Boolean(result?.ok) && typeof result?.data?.dataUrl !== "string";
+  if (result?.ok && screenshotEncodingFailed) {
+    emitProgress(
+      onProgress,
+      toolProgressRow({ callId: id, tool, path: firstTextKey(result?.data, PROGRESS_RESULT_KEYS) || path, status: "failed", code: "screenshot_encoding_failed" })
+    );
+  } else if (result?.ok) {
     emitProgress(
       onProgress,
       toolProgressRow({ callId: id, tool, path: firstTextKey(result?.data, PROGRESS_RESULT_KEYS) || path, status: "completed" })
@@ -785,10 +984,22 @@ async function runLocalTool(
     content: null,
     tool_calls: [{ id, type: "function", function: { name: tool, arguments: JSON.stringify(args || {}) } }]
   });
-  conversation.push({ role: "tool", tool_call_id: id, content: toolContent(result) });
+  conversation.push({
+    role: "tool",
+    tool_call_id: id,
+    content: toolContent(
+      typeof result?.data?.dataUrl === "string"
+        ? { ...result, data: { ...result.data, dataUrl: undefined, imageAttachedToTurn: true } }
+        : screenshotEncodingFailed
+          ? { ...result, data: { ...result.data, imageAttachedToTurn: false, imageDeliveryError: "Screenshot image encoding failed." } }
+          : result
+    )
+  });
   steps.push({
     tool,
     label,
+    args: args || {},
+    callId: id,
     ok: Boolean(result?.ok),
     data: result?.data ?? null,
     error: result?.error || null,
@@ -1087,14 +1298,46 @@ export async function runDesktopToolChat({
   onMeta,
   onChunk,
   onProgress,
-  onWorkspaceMutation
+  onWorkspaceMutation,
+  onRetryStatus,
+  onAskUser,
+  onGroupedApproval,
+  fallbackModels = [],
+  resumeSteps = []
 } = {}) {
   const runId = operationId || createRunId();
   const conversation = toRequestMessages(messages);
-  const steps = [];
+  const steps = Array.isArray(resumeSteps) ? [...resumeSteps] : [];
+  const resumingTurn = steps.length > 0;
   // One signature per attempt that already failed in this run, so a model that
   // repeats the same broken call gets the same refusal instead of a second run.
+  // A resumed turn also replays its completed steps into the transcript, so
+  // the model sees what really ran and never repeats it.
   const failedCalls = new Set();
+  if (steps.length > 0) {
+    const knownTools = new Set([...desktopToolNames(), ...SERVER_TOOL_NAMES]);
+    steps.forEach((step, index) => {
+      if (step?.ok === false) {
+        failedCalls.add(toolCallSignature(step.tool, step.args || {}));
+      }
+      if (!knownTools.has(step?.tool)) return;
+      const callId = step.callId || `resume_${index + 1}`;
+      conversation.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: callId,
+          type: "function",
+          function: { name: step.tool, arguments: JSON.stringify(step.args || {}) }
+        }]
+      });
+      conversation.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: toolContent({ ok: Boolean(step.ok), data: step.data ?? null, error: step.error || null })
+      });
+    });
+  }
   const toolExecutor = typeof executeTool === "function" ? executeTool : executeDesktopTool;
   // Every native call carries the turn's operation id, so Stop can cancel the
   // exact paused approval or running scan and cannot touch another chat's work.
@@ -1104,6 +1347,81 @@ export async function runDesktopToolChat({
       ...(operationId ? { operationId } : {}),
       ...(chatId ? { chatId } : {})
     });
+
+  const SERVER_TOOL_LABELS = Object.freeze({
+    ask_user: "Asking you a question",
+    web_search: "Searching the web",
+    search_images: "Searching images",
+    generate_image: "Generating your image"
+  });
+
+  // Server-executed tools (search/generation) run against the VupsRouter
+  // server from here; the full result (with image bytes) is kept in the
+  // step for chat attachment, while the model sees only metadata.
+  const executeServerTool = async (name, args) => {
+    if (name === "web_search") {
+      const out = await searchWebApi(args.query, { limit: args.limit, providers: args.providers, signal });
+      return { ok: true, data: { query: out.query, results: out.results, failures: out.failures } };
+    }
+    if (name === "search_images") {
+      const out = await searchImagesApi(args.query, { limit: args.limit, providers: args.providers, signal });
+      return {
+        ok: true,
+        data: {
+          query: out.query,
+          images: out.results,
+          failures: out.failures,
+          requestedCount: Number(args.requestedQuantity) > 0 ? Number(args.requestedQuantity) : out.requestedCount,
+          limit: out.limit,
+          relevance: out.relevance || null
+        }
+      };
+    }
+    if (name === "generate_image") {
+      const generated = await generateImage(args.prompt, signal);
+      return { ok: true, data: { image: generated.image, mimeType: generated.mimeType || "", model: generated.model || "" } };
+    }
+    return { ok: false, error: { code: "tool_not_available", message: `Unknown server tool ${name}.` } };
+  };
+
+  const modelFacingServerResult = (name, outcome) => {
+    if (!outcome?.ok) return outcome;
+    if (name === "search_images") {
+      const images = (outcome.data?.images || []).map(({ dataUrl, ...rest }) => rest);
+      const attachedCount = images.filter(image => image.retrievalStatus === "attached").length;
+      return {
+        ok: true,
+        data: {
+          query: outcome.data?.query || "",
+          images,
+          attachedCount,
+          requestedCount: outcome.data?.requestedCount ?? null,
+          limit: outcome.data?.limit ?? null,
+          delivery: {
+            searchCompleted: true,
+            resultsParsed: images.length,
+            imagesValidated: attachedCount,
+            imagesAttached: attachedCount,
+            imagesRendered: "app_renders_attached_images_on_this_message",
+            relevance: outcome.data?.relevance || null
+          },
+          failures: outcome.data?.failures || []
+        }
+      };
+    }
+    if (name === "generate_image") {
+      const image = outcome.data?.image || "";
+      return {
+        ok: true,
+        data: {
+          generated: true,
+          mimeType: outcome.data?.mimeType || "",
+          attached: typeof image === "string" && image.length <= 1600000
+        }
+      };
+    }
+    return outcome;
+  };
   let step = 0;
   // One reconnection line per round this app had to send again, owned by this
   // turn alone.
@@ -1112,8 +1430,122 @@ export async function runDesktopToolChat({
   try {
     emitProgress(onProgress, taskProgressRow(workspacePath));
 
+    // Ambiguity gate: a request that can mean materially different work
+    // ("I need a ChatGPT image") stops here and asks, before any tool runs.
+    // The answer joins this same run as a clarification line; completed
+    // steps and the dedupe records below are untouched, so nothing repeats.
+    if (!resumingTurn && typeof onAskUser === "function") {
+      const ambiguous = classifyAmbiguousRequest(userText || lastUserText(messages), {
+        history: messages,
+        hasWorkspace: Boolean(workspacePath)
+      });
+      if (ambiguous) {
+        const answer = await onAskUser({
+          question: ambiguous.question,
+          options: ambiguous.options,
+          signal
+        });
+        if (typeof answer === "string" && answer.trim()) {
+          userText = `${userText || lastUserText(messages)}\nClarification: ${answer.trim()}`;
+          emitProgress(onProgress, {
+            key: "clarification",
+            phase: "task",
+            status: "completed",
+            message: "Clarified the request with you."
+          });
+        }
+      }
+    }
+
+    // Grouped plan approval (Ask mode only, offered by the chat screen):
+    // one card for the whole predicted scope of this task. Approval is
+    // registered as a native task grant; denial stops the run before any
+    // tool executes and is preserved nowhere else.
+    if (!resumingTurn && typeof onGroupedApproval === "function") {
+      const scope = predictPermissionScope(userText || lastUserText(messages), { workspacePath });
+      if (scope.categories.length > 0) {
+        const approved = await onGroupedApproval({ ...scope, workspacePath, signal });
+        if (!approved) {
+          throw attachLocalResults(
+            new DesktopChatError(
+              "The user did not allow this task to run. Nothing was changed.",
+              "approval_denied"
+            ),
+            steps
+          );
+        }
+        await grantDesktopTask({
+          taskId: operationId || runId,
+          chatId: chatId || "",
+          categories: scope.categories,
+          apps: scope.apps,
+          paths: scope.paths
+        }).catch(() => {});
+        emitProgress(onProgress, {
+          key: "permission-scope",
+          phase: "task",
+          status: "completed",
+          message: "Permissions approved for this task."
+        });
+      }
+    }
+
+    // Explicit image generation/search runs server-side before the model
+    // loop and lands in the transcript as a tool result, so the model
+    // writes the final answer from real results instead of guessing.
+    if (!resumingTurn) {
+      const imageIntent = classifyImageRequest(userText || lastUserText(messages));
+      if (imageIntent) {
+        const toolName = imageIntent.kind === "generate" ? "generate_image" : "search_images";
+        const args = imageIntent.kind === "generate"
+          ? { prompt: imageIntent.prompt }
+          : { query: imageIntent.query, limit: imageIntent.limit || 4, requestedQuantity: imageIntent.requestedQuantity ?? undefined };
+        const callId = `local_${toolName}_1`;
+        let outcome;
+        try {
+          outcome = await executeServerTool(toolName, args);
+        } catch (error) {
+          if (error?.name === "AbortError" || signal?.aborted) throw error;
+          const failure = requestError(error);
+          outcome = { ok: false, error: { code: failure.code || "tool_failed", message: failure.message } };
+        }
+        steps.push({
+          tool: toolName,
+          label: SERVER_TOOL_LABELS[toolName],
+          args,
+          callId,
+          ok: Boolean(outcome.ok),
+          data: outcome.data ?? null,
+          error: outcome.error || null
+        });
+        conversation.push({
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: callId, type: "function", function: { name: toolName, arguments: JSON.stringify(args) } }]
+        });
+        conversation.push({
+          role: "tool",
+          tool_call_id: callId,
+          content: toolContent(modelFacingServerResult(toolName, outcome))
+        });
+        emitProgress(onProgress, toolProgressRow({
+          callId,
+          tool: toolName,
+          path: args.query || args.prompt || "",
+          status: outcome.ok ? "completed" : "failed",
+          ...(outcome.ok ? {} : { code: outcome.error?.code || "tool_failed" })
+        }));
+        if (toolName === "generate_image" && !outcome.ok) {
+          throw attachLocalResults(
+            new DesktopChatError(outcome.error?.message || "Image generation failed.", outcome.error?.code || "image_generation_failed"),
+            steps
+          );
+        }
+      }
+    }
+
     const fastTask = matchLocalFileTask(userText || lastUserText(messages));
-    if (fastTask) {
+    if (fastTask && !resumingTurn) {
       try {
         await runFastPath(fastTask, {
           conversation,
@@ -1148,10 +1580,11 @@ export async function runDesktopToolChat({
     const explicitIntents = matchDesktopIntents(userText || lastUserText(messages), {
       workspaceRoot: workspacePath
     });
-    if (explicitIntents.length > 0) {
+    if (explicitIntents.length > 0 && !resumingTurn) {
       for (let index = 0; index < explicitIntents.length; index += 1) {
         const intent = explicitIntents[index];
-        await runLocalTool(intent.tool, intent.args, {
+        const before = steps.length;
+        const routed = await runLocalTool(intent.tool, intent.args, {
           callId: `local_router_${index + 1}`,
           conversation,
           steps,
@@ -1160,9 +1593,21 @@ export async function runDesktopToolChat({
           executeTool: executeForOperation,
           onWorkspaceMutation
         });
+        const row = steps.length > before ? steps[steps.length - 1] : null;
+        if (row?.ok === false || routed?.ok === false) {
+          failedCalls.add(toolCallSignature(intent.tool, intent.args));
+        }
       }
       const content = localFilesystemSummary(steps);
-      if (content) {
+      // The shortcut may end the turn only when the whole request was that
+      // one action. A multi-step request (numbered steps, dependent actions)
+      // always continues into the model loop below with the router's real
+      // results already in the conversation — a launch is never completion
+      // of a larger task, and completed router steps are not repeated
+      // because CoreBrain/model see their results above.
+      const clauses = splitClauses(userText || lastUserText(messages));
+      const completeSingleAction = explicitIntents.length === 1 && clauses.length === 1;
+      if (content && completeSingleAction) {
         onChunk?.(content);
         return {
           content,
@@ -1180,65 +1625,99 @@ export async function runDesktopToolChat({
 
     // The server numbers the model rounds of a run from zero and returns its own
     // count, so the key the app announces matches the row the server writes for
-    // the same round instead of becoming a second line.
+    // the same round instead of becoming a second line. The rounds themselves
+    // run on the shared Core Brain loop: one model round at a time, tools
+    // executed in order through the native bridge, results fed back truthfully.
     let providerStep = 0;
+    let round = step;
+    let lastFinal = null;
+    let localOnlyContent = null;
+    const gateText =
+      (typeof userText === "string" && userText.trim()) || lastUserText(messages);
 
-    while (step <= MAX_STEPS) {
+    // Sequential model fallback: a busy/unavailable model gets one attempt
+    // while fallbacks remain (never hammer a busy model five times), then
+    // the next configured model continues this same run with the same
+    // transcript and completed steps. Permanent quota/auth/model errors
+    // never switch or retry — they fail the turn with their real reason.
+    let currentModel = model || undefined;
+    const modelFallbacks = [...new Set(
+      (Array.isArray(fallbackModels) ? fallbackModels : [])
+        .map(entry => String(entry || "").trim())
+        .filter(entry => entry && entry !== currentModel)
+    )].slice(0, 4);
+    let fallbackIndex = 0;
+    const isBusyModelFailure = failure =>
+      !PERMANENT_QUOTA_CODES.has(failure.code) &&
+      (failure.status === 429 || failure.status === 502 || failure.status === 503 || failure.status === 504 ||
+        RETRYABLE_CODES.has(failure.code));
+
+    const ask = async ({ messages: roundMessages }) => {
       if (signal?.aborted) throw abortError();
       emitProgress(onProgress, providerProgressRow(providerStep));
-      const body = {
-        runId,
-        conversationId: conversationId || undefined,
-        messages: conversation,
-        model: model || undefined,
-        mode,
-        assistantMessageId,
-        ...(userMessageId ? { userMessageId } : {})
-      };
-      if (workspacePath) body.workspacePath = workspacePath;
-      if (configId) body.configId = configId;
-      if (providerId) body.providerId = providerId;
-      if (source) body.source = source;
-      if (vups) body.vups = true;
-      if (typeof temperature === "number") body.temperature = temperature;
 
       let data;
-      try {
-        // A model step may legitimately take minutes (long reasoning, a large
-        // tool result). Stop still aborts through the signal; there is no
-        // artificial wall-clock cutoff on this request. A busy or unreachable
-        // round is retried a bounded number of times before the turn is failed.
-        data = await postDesktopToolRound(body, { signal, onConnection: connection });
-      } catch (error) {
-        if (signal?.aborted) throw abortError();
-        // postDesktopToolRound already mapped the HTTP failure into this
-        // taxonomy; mapping it again would erase the server status and turn a
-        // 404 into a null-status network error.
-        const failure = error instanceof DesktopChatError ? error : requestError(error);
-        // The provider cannot receive tool definitions, so the model can never
-        // see these tools. The tools already ran on the real filesystem, so the
-        // verified local result is the answer; handing the turn to a model that
-        // cannot see it is what produced "I can't search your filesystem".
-        const localOnly = steps.length > 0 && failure.code === "tool_calling_unsupported";
-        if (localOnly) {
-          const content = localFilesystemSummary(steps);
-          if (content) {
-            onChunk?.(content);
-            return {
-              content,
-              conversationId: conversationId || null,
-              messageId: assistantMessageId || null,
-              finishReason: "stop",
-              saveWarning: null,
-              artifact: null,
-              artifacts: [],
-              continuedFile: null,
-              localSteps: steps,
-              localOnly: true
-            };
+      for (;;) {
+        const body = {
+          runId,
+          conversationId: conversationId || undefined,
+          messages: roundMessages,
+          model: currentModel || undefined,
+          mode,
+          assistantMessageId,
+          ...(userMessageId ? { userMessageId } : {})
+        };
+        if (workspacePath) body.workspacePath = workspacePath;
+        if (configId) body.configId = configId;
+        if (providerId) body.providerId = providerId;
+        if (source) body.source = source;
+        if (vups) body.vups = true;
+        if (typeof temperature === "number") body.temperature = temperature;
+
+        try {
+          // A model step may legitimately take minutes (long reasoning, a large
+          // tool result). Stop still aborts through the signal; there is no
+          // artificial wall-clock cutoff on this request. A busy or unreachable
+          // round is retried a bounded number of times before the turn is failed —
+          // or, while configured fallbacks remain, switched once per model.
+          data = await postDesktopToolRound(body, {
+            signal,
+            onConnection: connection,
+            onRetryStatus,
+            maxAttempts: fallbackIndex < modelFallbacks.length ? 1 : undefined
+          });
+          break;
+        } catch (error) {
+          if (signal?.aborted) throw abortError();
+          // postDesktopToolRound already mapped the HTTP failure into this
+          // taxonomy; mapping it again would erase the server status and turn a
+          // 404 into a null-status network error.
+          const failure = error instanceof DesktopChatError ? error : requestError(error);
+          // The provider cannot receive tool definitions, so the model can never
+          // see these tools. The tools already ran on the real filesystem, so the
+          // verified local result is the answer; handing the turn to a model that
+          // cannot see it is what produced "I can't search your filesystem".
+          const localOnly = steps.length > 0 && failure.code === "tool_calling_unsupported";
+          if (localOnly) {
+            const content = localFilesystemSummary(steps);
+            if (content) {
+              localOnlyContent = content;
+              return { content, toolCalls: [], finishReason: "stop" };
+            }
           }
+          if (isBusyModelFailure(failure) && fallbackIndex < modelFallbacks.length) {
+            currentModel = modelFallbacks[fallbackIndex];
+            fallbackIndex += 1;
+            emitProgress(onProgress, {
+              key: "model-fallback",
+              phase: "provider",
+              status: "running",
+              message: "AI model unavailable. Trying another configured model…"
+            });
+            continue;
+          }
+          throw attachLocalResults(failure, steps);
         }
-        throw attachLocalResults(failure, steps);
       }
 
       // The rows the server wrote for this round are the authoritative outcomes
@@ -1248,24 +1727,11 @@ export async function runDesktopToolChat({
       providerStep = Number.isFinite(data?.steps) ? data.steps : providerStep + 1;
 
       if (data?.type === "final") {
-        const content = String(data.content ?? data.message?.content ?? "");
-        if (data.conversationId) {
-          onMeta?.({
-            conversationId: data.conversationId,
-            messageId: data.message?.messageId || assistantMessageId
-          });
-        }
-        if (content) onChunk?.(content);
+        lastFinal = data;
         return {
-          content,
-          conversationId: data.conversationId || conversationId || null,
-          messageId: data.message?.messageId || assistantMessageId || null,
-          finishReason: data.finishReason || "stop",
-          saveWarning: null,
-          artifact: data.artifact || null,
-          artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
-          continuedFile: null,
-          localSteps: steps.length > 0 ? steps : undefined
+          content: String(data.content ?? data.message?.content ?? ""),
+          toolCalls: [],
+          finishReason: data.finishReason || "stop"
         };
       }
 
@@ -1275,7 +1741,7 @@ export async function runDesktopToolChat({
           steps
         );
       }
-      if (step === MAX_STEPS) {
+      if (round >= MAX_STEPS) {
         throw attachLocalResults(
           new DesktopChatError(
             "The assistant used too many local filesystem tool rounds. Ask a narrower question and try again.",
@@ -1284,91 +1750,213 @@ export async function runDesktopToolChat({
           steps
         );
       }
+      round += 1;
+      return {
+        content: typeof data.assistantMessage?.content === "string" ? data.assistantMessage.content : "",
+        toolCalls: data.toolCalls.slice(0, MAX_CALLS_PER_STEP),
+        finishReason: data.finishReason || "tool_calls"
+      };
+    };
 
-      const calls = data.toolCalls.slice(0, MAX_CALLS_PER_STEP);
-      conversation.push({
-        role: "assistant",
-        content: typeof data.assistantMessage?.content === "string" ? data.assistantMessage.content : null,
-        tool_calls: calls
-      });
-
-      // The gate reads the user's own words for this turn, never the model's
-      // paraphrase of them, so a greeting stays a greeting however it is echoed.
-      const gateText =
-        (typeof userText === "string" && userText.trim()) || lastUserText(messages);
-
-      for (const call of calls) {
-        if (signal?.aborted) throw abortError();
-        const name = call?.function?.name || "";
-        const callId = call?.id || `desktop_call_${step}`;
-        let args;
-        try {
-          args = parseArguments(call?.function?.arguments);
-        } catch (error) {
-          conversation.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: toolContent({
-              ok: false,
-              error: { code: "invalid_arguments", message: error?.message || "The tool arguments were not valid JSON." }
-            })
-          });
-          steps.push({ tool: name, label: desktopToolLabel(name), ok: false, data: null, error: null });
-          continue;
-        }
-        // Deterministic intent gate: a model-generated tool call cannot bypass
-        // what the user actually asked for. A greeting, an explanation or an
-        // ordinary coding request never reaches the terminal or the filesystem.
-        if (!toolAllowedForRequest(name, gateText)) {
-          const denial = toolDenial(name, gateText);
-          conversation.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: toolContent({ ok: false, error: denial })
-          });
-          // No step row: nothing ran, so the transcript records no operation.
-          continue;
-        }
-        // The same call that already failed in this run is not made twice: a
-        // loop that repeats one broken attempt never gives the user an answer.
-        const signature = toolCallSignature(name, args);
-        if (failedCalls.has(signature)) {
-          const repeat = {
-            code: "repeat_blocked",
-            message: `The same ${desktopToolLabel(name)} request already failed in this run, so it was not run again. Address the reported cause before asking for it once more.`
-          };
-          conversation.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: toolContent({ ok: false, error: repeat })
-          });
-          steps.push({ tool: name, label: desktopToolLabel(name), ok: false, data: null, error: repeat });
-          continue;
-        }
-        const before = steps.length;
-        await runLocalTool(name, args, {
-          callId,
-          conversation,
-          steps,
-          onProgress,
-          signal,
-          onWorkspaceMutation,
-          executeTool: executeForOperation
-        });
-        const row = steps.length > before ? steps[steps.length - 1] : null;
-        if (row && row.ok === false) failedCalls.add(signature);
-        if (signal?.aborted) throw abortError();
+    const LAUNCH_TOOLS = new Set(["launch_app", "launch_application", "open_application"]);
+    const launchKeyFor = (args, data) => {
+      const raw = String(args?.name || args?.path || data?.name || data?.executable || "").trim().toLowerCase();
+      const base = raw.split(/[\\/]/).pop() || raw;
+      return base.replace(/^google\s+/, "").replace(/\.exe$/, "").trim();
+    };
+    // Launches the deterministic router (or a resumed turn) already
+    // completed in this run: the model repeating one is served the recorded
+    // result instead of opening the app a second time.
+    const completedLaunches = new Map();
+    for (const step of steps) {
+      if (step?.ok && LAUNCH_TOOLS.has(step.tool)) {
+        const key = launchKeyFor(step.args || {}, step.data || {});
+        if (key) completedLaunches.set(key, { ok: true, data: step.data ?? null });
       }
-      step += 1;
     }
 
-    throw attachLocalResults(
-      new DesktopChatError(
-        "The assistant used too many local filesystem tool rounds. Ask a narrower question and try again.",
-        "tool_round_limit"
-      ),
-      steps
-    );
+    const executeCoreTool = async ({ id, name, arguments: rawArguments }) => {
+      if (signal?.aborted) throw abortError();
+      let args;
+      try {
+        args = parseArguments(rawArguments);
+      } catch (error) {
+        return {
+          ok: false,
+          error: { code: "invalid_arguments", message: error?.message || "The tool arguments were not valid JSON." }
+        };
+      }
+      // Deterministic intent gate: a model-generated tool call cannot bypass
+      // what the user actually asked for. A greeting, an explanation or an
+      // ordinary coding request never reaches the terminal or the filesystem.
+      if (!toolAllowedForRequest(name, gateText)) {
+        return { ok: false, error: toolDenial(name, gateText) };
+      }
+      // The same call that already failed in this run is not made twice: a
+      // loop that repeats one broken attempt never gives the user an answer.
+      const signature = toolCallSignature(name, args);
+      if (failedCalls.has(signature)) {
+        const repeat = {
+          code: "repeat_blocked",
+          message: `The same ${desktopToolLabel(name)} request already failed in this run, so it was not run again. Address the reported cause before asking for it once more.`
+        };
+        steps.push({ tool: name, label: desktopToolLabel(name), ok: false, data: null, error: repeat });
+        return { ok: false, error: repeat };
+      }
+      // ask_user pauses this same run on the user's answer: nothing is
+      // executed, completed steps stay recorded, and the loop continues
+      // with the answer instead of repeating finished work.
+      if (name === "ask_user") {
+        if (typeof onAskUser !== "function") {
+          return {
+            ok: false,
+            error: {
+              code: "clarification_unavailable",
+              message: "There is no way to ask the user in this context. Ask one short question in chat instead."
+            }
+          };
+        }
+        const question = String(args?.question || "").trim();
+        if (!question) {
+          return { ok: false, error: { code: "invalid_arguments", message: "ask_user needs a question." } };
+        }
+        const answer = await onAskUser({
+          question,
+          options: Array.isArray(args?.options) ? args.options.filter(option => typeof option === "string").slice(0, 6) : [],
+          signal
+        });
+        steps.push({
+          tool: name,
+          label: SERVER_TOOL_LABELS[name],
+          args,
+          callId: id,
+          ok: true,
+          data: { answer: String(answer || "") },
+          error: null
+        });
+        return { ok: true, data: { answer: String(answer || "") } };
+      }
+      // Server-executed search/generation: full results (with image bytes)
+      // stay in the step for chat attachment; the model sees metadata only.
+      if (SERVER_TOOL_NAMES.includes(name)) {
+        let outcome;
+        try {
+          outcome = await executeServerTool(name, args);
+        } catch (error) {
+          if (error?.name === "AbortError" || signal?.aborted) throw error;
+          const failure = requestError(error);
+          outcome = { ok: false, error: { code: failure.code || "tool_failed", message: failure.message } };
+        }
+        steps.push({
+          tool: name,
+          label: SERVER_TOOL_LABELS[name] || desktopToolLabel(name),
+          args,
+          callId: id,
+          ok: Boolean(outcome.ok),
+          data: outcome.data ?? null,
+          error: outcome.error || null
+        });
+        if (!outcome.ok) failedCalls.add(signature);
+        return modelFacingServerResult(name, outcome);
+      }
+      if (LAUNCH_TOOLS.has(name)) {
+        const key = launchKeyFor(args, null);
+        if (key && completedLaunches.has(key)) {
+          const stored = completedLaunches.get(key);
+          steps.push({ tool: name, label: desktopToolLabel(name), args, callId: id, ok: true, data: stored.data ?? null, error: null, deduped: true });
+          return { ...stored, deduped: true };
+        }
+      }
+      const before = steps.length;
+      const result = await runLocalTool(name, args, {
+        callId: id,
+        conversation: [],
+        steps,
+        onProgress,
+        signal,
+        onWorkspaceMutation,
+        executeTool: executeForOperation
+      });
+      const row = steps.length > before ? steps[steps.length - 1] : null;
+      if (row && row.ok === false) failedCalls.add(signature);
+      if (signal?.aborted) throw abortError();
+      if (result?.ok && LAUNCH_TOOLS.has(name)) {
+        const key = launchKeyFor(args, result.data || {});
+        if (key) completedLaunches.set(key, { ok: true, data: result.data ?? null });
+      }
+      // Screenshot pixels reach the user as a chat attachment (collected from
+      // steps at return time), never through the model transcript bound. The
+      // flag means "bytes are attached to this turn for the app to render";
+      // only the rendered chat can confirm the user actually saw it.
+      if (typeof result?.data?.dataUrl === "string") {
+        return { ...result, data: { ...result.data, dataUrl: undefined, imageAttachedToTurn: true } };
+      }
+      if (name === "capture_screen" && result?.ok) {
+        return { ...result, data: { ...result.data, imageAttachedToTurn: false, imageDeliveryError: "Screenshot image encoding failed." } };
+      }
+      return result;
+    };
+
+    let outcome;
+    try {
+      outcome = await runCoreBrain({
+        messages: conversation,
+        tools: DESKTOP_TOOL_REGISTRY,
+        ask,
+        executeTool: executeCoreTool,
+        maxSteps: MAX_STEPS + 1
+      });
+    } catch (error) {
+      if (error instanceof CoreBrainError && (error.code === "max_steps_exceeded" || error.code === "budget_checkpoint")) {
+        throw attachLocalResults(
+          new DesktopChatError(
+            "The assistant used too many local filesystem tool rounds. Ask a narrower question and try again.",
+            "tool_round_limit"
+          ),
+          steps
+        );
+      }
+      throw error;
+    }
+
+    if (localOnlyContent) {
+      onChunk?.(localOnlyContent);
+      return {
+        content: localOnlyContent,
+        conversationId: conversationId || null,
+        messageId: assistantMessageId || null,
+        finishReason: "stop",
+        saveWarning: null,
+        artifact: null,
+        artifacts: [],
+        continuedFile: null,
+        localSteps: steps,
+        localOnly: true,
+        images: collectScreenshotImages(steps)
+      };
+    }
+
+    const data = lastFinal;
+    const content = String(data?.content ?? data?.message?.content ?? outcome.content ?? "");
+    if (data?.conversationId) {
+      onMeta?.({
+        conversationId: data.conversationId,
+        messageId: data.message?.messageId || assistantMessageId
+      });
+    }
+    if (content) onChunk?.(content);
+    return {
+      content,
+      conversationId: data?.conversationId || conversationId || null,
+      messageId: data?.message?.messageId || assistantMessageId || null,
+      finishReason: data?.finishReason || outcome.finishReason || "stop",
+      saveWarning: null,
+      artifact: data?.artifact || null,
+      artifacts: Array.isArray(data?.artifacts) ? data.artifacts : [],
+      continuedFile: null,
+      localSteps: steps.length > 0 ? steps : undefined,
+      images: collectScreenshotImages(steps)
+    };
   } finally {
     // A run that ends for any reason must not leave a card on screen whose
     // waiting tool call no longer exists. Scoped to this operation so ending

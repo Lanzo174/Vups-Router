@@ -1566,25 +1566,60 @@ pub fn launch_plan(
     operation_id: &str,
     plan: &LaunchPlan,
 ) -> Result<Value, ExecError> {
-    if !plan.exe.is_file() {
-        return Err(ExecError::new(
-            "app_not_found",
-            format!(
-                "The app executable no longer exists: {}.",
-                display_path(&plan.exe)
-            ),
-        ));
-    }
+    let packaged_id = plan
+        .exe
+        .to_string_lossy()
+        .strip_prefix("AppsFolder:")
+        .map(str::to_string);
+    let (program, spawn_args): (String, Vec<String>) = match &packaged_id {
+        Some(app_id) => {
+            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let explorer = PathBuf::from(windir).join("explorer.exe");
+            if !explorer.is_file() {
+                return Err(ExecError::new(
+                    "app_not_found",
+                    "The Windows shell that launches packaged apps was not found.",
+                ));
+            }
+            (
+                display_path(&explorer),
+                std::iter::once(format!("shell:AppsFolder\\{app_id}"))
+                    .chain(plan.args.iter().cloned())
+                    .collect(),
+            )
+        }
+        None => {
+            if !plan.exe.is_file() {
+                return Err(ExecError::new(
+                    "app_not_found",
+                    format!(
+                        "The app executable no longer exists: {}.",
+                        display_path(&plan.exe)
+                    ),
+                ));
+            }
+            (display_path(&plan.exe), plan.args.clone())
+        }
+    };
     let cwd = plan.cwd.clone().unwrap_or_else(|| {
-        plan.exe
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        // Packaged pseudo-paths (AppsFolder:...) have no real parent folder;
+        // an empty cwd makes the spawn itself fail, so fall back to temp.
+        match plan.exe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => std::env::temp_dir(),
+        }
     });
-    let command_line = std::iter::once(display_path(&plan.exe))
-        .chain(plan.args.iter().cloned())
+    let command_line = std::iter::once(program.clone())
+        .chain(spawn_args.iter().cloned())
         .collect::<Vec<_>>()
         .join(" ");
+    // Snapshot existing windows before spawning: single-instance apps hand
+    // the launch to the already-running process, so the usable window is a
+    // NEW handle owned by a PID this spawn never created.
+    let before_hwnds: Vec<usize> = crate::computer_use::list_windows(300)
+        .into_iter()
+        .map(|info| info.hwnd)
+        .collect();
     let process = spawn_managed(
         registry,
         operation_id,
@@ -1592,8 +1627,8 @@ pub fn launch_plan(
         &plan.name,
         &command_line,
         &cwd,
-        &display_path(&plan.exe),
-        &plan.args,
+        &program,
+        &spawn_args,
         false,
     )?;
     thread::sleep(Duration::from_millis(350));
@@ -1613,6 +1648,29 @@ pub fn launch_plan(
             ),
         ));
     }
+    // A running process is not proof of a usable window: poll (bounded) for
+    // the app's top-level window, confirm ownership, and try to foreground
+    // it. Input tools re-verify focus before acting; this only reports what
+    // the launch actually produced.
+    let spawned_pid = snapshot["pid"].as_i64().and_then(|value| u32::try_from(value).ok());
+    // Poll even when the spawned stub already exited with code 0: that is
+    // exactly what a single-instance handoff looks like, and the usable
+    // window belongs to the pre-existing process.
+    let window = crate::computer_use::wait_for_launched_window(
+        spawned_pid,
+        &plan.name,
+        packaged_id.is_some(),
+        &before_hwnds,
+        Duration::from_secs(5),
+    );
+    let existing_process_window = window
+        .as_ref()
+        .map(|info| spawned_pid.map(|pid| info.pid != pid).unwrap_or(true))
+        .unwrap_or(false);
+    let focused = window
+        .as_ref()
+        .map(|info| crate::computer_use::focus_window_handle(info.hwnd))
+        .unwrap_or(false);
     Ok(json!({
         "processId": snapshot["processId"],
         "pid": snapshot["pid"],
@@ -1620,11 +1678,16 @@ pub fn launch_plan(
         "executable": display_path(&plan.exe),
         "arguments": plan.args,
         "status": snapshot["status"],
-        "running": running,
+        "running": running || window.is_some(),
         "exitCode": snapshot["exitCode"],
-        "verified": running,
+        "verified": running || window.is_some(),
+        "existingProcessWindow": existing_process_window,
+        "windowReady": window.is_some(),
+        "window": window.as_ref().map(|info| info.to_json()),
+        "focused": focused,
+        "packaged": packaged_id.is_some(),
         "alternatives": plan.alternatives,
-        "note": "VupsRouter launched this executable. It can report the process, and close it on request; it does not drive the app's interface."
+        "note": "VupsRouter launched this executable and verified the process. windowReady/focused say whether a usable top-level window was found and foregrounded; interact with the app through the computer-use tools and verify from their results, never from the launch alone.",
     }))
 }
 
@@ -1690,6 +1753,17 @@ foreach ($menu in $menus) {
     } catch {}
   }
 }
+try {
+  Get-StartApps | ForEach-Object {
+    if ($_.AppID) {
+      $apps.Add([pscustomobject]@{
+        name = $_.Name
+        path = ("AppsFolder:" + $_.AppID)
+        source = "packaged"
+      })
+    }
+  }
+} catch {}
 @($apps | Sort-Object name -Unique | Select-Object -First 500) | ConvertTo-Json -Compress
 "#;
 
@@ -1831,6 +1905,9 @@ fn run_powershell(script: &str, timeout: Duration) -> Result<String, ExecError> 
 }
 
 fn resolve_launcher(path: PathBuf) -> PathBuf {
+    if path.to_string_lossy().starts_with("AppsFolder:") {
+        return path;
+    }
     let Some(stem) = path
         .file_stem()
         .map(|value| value.to_string_lossy().to_string())
@@ -1869,6 +1946,19 @@ fn normalize_app(raw: Value) -> Option<InstalledApp> {
     let lower_name = name.to_ascii_lowercase();
     if lower_name.contains("uninstall") || lower_name.contains("unins0") {
         return None;
+    }
+    // Packaged (MSIX/UWP) apps have no exe file to verify: their identity is
+    // the AppUserModelId, launched through the shell AppsFolder. Discovery
+    // and launch stay separate — finding one never launches it.
+    if let Some(id) = path.strip_prefix("AppsFolder:") {
+        if id.trim().is_empty() {
+            return None;
+        }
+        return Some(InstalledApp {
+            name: truncate_chars(name, 120),
+            path: path.to_string(),
+            source: source.to_string(),
+        });
     }
     let raw_path = PathBuf::from(path);
     if !raw_path.is_file() {
@@ -1950,8 +2040,15 @@ pub fn search_apps(force_refresh: bool, query: &str) -> Result<Vec<InstalledApp>
     if needle.is_empty() {
         return Ok(apps.into_iter().take(100).collect());
     }
+    Ok(rank_apps(&needle, &apps).into_iter().map(|(_, app)| app).collect())
+}
+
+/// Match tiers, strongest first: 0 exact name/stem, 1 unique prefix,
+/// 2 substring. Pure so the launch decision is unit-testable without a
+/// desktop.
+fn rank_apps(needle: &str, apps: &[InstalledApp]) -> Vec<(u8, InstalledApp)> {
     let mut scored: Vec<(u8, InstalledApp)> = apps
-        .into_iter()
+        .iter()
         .filter_map(|app| {
             let name = app.name.to_ascii_lowercase();
             let stem = Path::new(&app.path)
@@ -1960,14 +2057,14 @@ pub fn search_apps(force_refresh: bool, query: &str) -> Result<Vec<InstalledApp>
                 .unwrap_or_default();
             let score = if name == needle || stem == needle {
                 0
-            } else if name.starts_with(&needle) || stem.starts_with(&needle) {
+            } else if name.starts_with(needle) || stem.starts_with(needle) {
                 1
-            } else if name.contains(&needle) || stem.contains(&needle) {
+            } else if name.contains(needle) || stem.contains(needle) {
                 2
             } else {
                 return None;
             };
-            Some((score, app))
+            Some((score, app.clone()))
         })
         .collect();
     scored.sort_by(|(left_score, left), (right_score, right)| {
@@ -1981,7 +2078,79 @@ pub fn search_apps(force_refresh: bool, query: &str) -> Result<Vec<InstalledApp>
                     .cmp(&left.name.to_ascii_lowercase())
             })
     });
-    Ok(scored.into_iter().map(|(_, app)| app).collect())
+    scored
+}
+
+/// The launch decision. Only exact (tier 0) or unique-prefix (tier 1)
+/// evidence may launch — and only when a single app holds that tier.
+/// Substring-only evidence, numeric/short fragments, and multiple winners
+/// are structured refusals naming the candidates, never a guess.
+fn select_launch_match(
+    query: &str,
+    ranked: &[(u8, InstalledApp)],
+) -> Result<InstalledApp, ExecError> {
+    let query = query.trim();
+    if query.chars().count() < 3 || query.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ExecError::new(
+            "invalid_arguments",
+            format!(
+                "The app query \"{}\" is too short or numeric to identify an application safely. \
+                 Name the application (for example Notepad, Visual Studio Code, Google Chrome) \
+                 and nothing will be launched from this fragment.",
+                truncate_chars(query, 120)
+            ),
+        ));
+    }
+    let Some(&(best_tier, _)) = ranked.first() else {
+        return Err(ExecError::new(
+            "app_not_found",
+            format!(
+                "No installed app matched \"{}\". Call list_installed_apps to see what this PC has, \
+                 and do not claim the app was launched.",
+                truncate_chars(query, 120)
+            ),
+        ));
+    };
+    if best_tier >= 2 {
+        let candidates = ranked
+            .iter()
+            .take(5)
+            .map(|(_, app)| format!("{} ({})", app.name, app.path))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ExecError::new(
+            "app_ambiguous",
+            format!(
+                "\"{}\" only weakly matches installed applications, so nothing was launched. \
+                 Candidates: {}. Name the exact application to launch one of them.",
+                truncate_chars(query, 120),
+                candidates
+            ),
+        ));
+    }
+    let winners: Vec<&InstalledApp> = ranked
+        .iter()
+        .filter(|(score, _)| *score == best_tier)
+        .map(|(_, app)| app)
+        .collect();
+    if winners.len() > 1 {
+        let candidates = winners
+            .iter()
+            .take(5)
+            .map(|app| format!("{} ({})", app.name, app.path))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ExecError::new(
+            "app_ambiguous",
+            format!(
+                "\"{}\" matches several installed applications equally well, so nothing was launched. \
+                 Candidates: {}. Name the exact application (or exact executable path) to launch one of them.",
+                truncate_chars(query, 120),
+                candidates
+            ),
+        ));
+    }
+    Ok(winners[0].clone())
 }
 
 pub fn find_app_plan(
@@ -2067,26 +2236,17 @@ pub fn find_app_plan(
                 "Provide the app name or an absolute executable path.",
             )
         })?;
-    let matches = search_apps(false, query)?;
-    let Some(first) = matches.first() else {
-        return Err(ExecError::new(
-            "app_not_found",
-            format!(
-                "No installed app matched \"{}\". Call list_installed_apps to see what this PC has, \
-                 and do not claim the app was launched.",
-                truncate_chars(query, 120)
-            ),
-        ));
-    };
-    let alternatives = matches
+    let ranked = rank_apps(&query.trim().to_ascii_lowercase(), &discover_apps(false)?);
+    let chosen = select_launch_match(query, &ranked)?;
+    let alternatives = ranked
         .iter()
-        .skip(1)
+        .filter(|(_, app)| app.path != chosen.path)
         .take(3)
-        .map(|app| format!("{} ({})", app.name, app.path))
+        .map(|(_, app)| format!("{} ({})", app.name, app.path))
         .collect();
     Ok(LaunchPlan {
-        exe: PathBuf::from(&first.path),
-        name: first.name.clone(),
+        exe: PathBuf::from(&chosen.path),
+        name: chosen.name.clone(),
         args: extra_args,
         cwd,
         alternatives,
@@ -2285,6 +2445,53 @@ mod tests {
             assert!(Path::new(&chrome.path).is_file(), "{}", chrome.path);
         }
         eprintln!("[apps] discovered {}", apps.len());
+    }
+
+    fn fake_app(name: &str, path: &str) -> InstalledApp {
+        InstalledApp { name: name.into(), path: path.into(), source: "test".into() }
+    }
+
+    #[test]
+    fn launch_selection_requires_exact_or_unique_prefix_tiers() {
+        let apps = vec![
+            fake_app("Notepad", r"C:\Windows\System32\notepad.exe"),
+            fake_app("SKlauncher 4.0", r"C:\Apps\SKlauncher.exe"),
+            fake_app("Visual Studio Code", r"C:\Apps\Code.exe"),
+        ];
+        // Exact canonical name launches.
+        let ranked = rank_apps("notepad", &apps);
+        assert_eq!(ranked[0].0, 0);
+        assert_eq!(select_launch_match("notepad", &ranked).map(|a| a.name).unwrap(), "Notepad");
+        // Unique strong prefix launches.
+        let ranked = rank_apps("visual studio", &apps);
+        assert_eq!(select_launch_match("visual studio", &ranked).map(|a| a.name).unwrap(), "Visual Studio Code");
+        // A numeric fragment must never launch the app whose name contains it.
+        let ranked = rank_apps("4", &apps);
+        assert!(select_launch_match("4", &ranked).is_err(), "numeric-only queries are rejected");
+        // Substring-only evidence is ambiguity, not a launch decision.
+        let ranked = rank_apps("launcher", &apps);
+        let error = select_launch_match("launcher", &ranked).expect_err("substring-only must not launch");
+        assert_eq!(error.code, "app_ambiguous");
+        assert!(error.message.contains("SKlauncher"), "candidates are named: {}", error.message);
+        // Two exact-name entries at different paths are ambiguous too.
+        let dupes = vec![
+            fake_app("Widget", r"C:\a\widget.exe"),
+            fake_app("Widget", r"C:\b\widget.exe"),
+        ];
+        let ranked = rank_apps("widget", &dupes);
+        assert_eq!(select_launch_match("widget", &ranked).expect_err("dupes").code, "app_ambiguous");
+    }
+
+    #[test]
+    fn packaged_apps_normalize_without_an_exe_file() {
+        let raw = json!({
+            "name": "Notepad",
+            "path": "AppsFolder:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            "source": "packaged"
+        });
+        let app = normalize_app(raw).expect("packaged entry kept");
+        assert_eq!(app.name, "Notepad");
+        assert!(app.path.starts_with("AppsFolder:"));
     }
 
     #[cfg(windows)]

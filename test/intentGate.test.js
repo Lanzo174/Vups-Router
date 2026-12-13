@@ -297,3 +297,43 @@ test("the gate is pure and never touches the network, the DOM or the model", () 
   assert.doesNotMatch(source, /fetch|localStorage|window\.|document\./);
   assert.equal(classifyRequestIntent("Hii"), classifyRequestIntent("Hii"));
 });
+
+test("canonical intent parity matches the backend classifier", () => {
+  const cases = [
+    ["How does Notepad work?", "none"],
+    ["Is Notepad installed?", "inspect"],
+    ["What windows are open?", "inspect"],
+    ["Open Windows Notepad", "action"],
+    ["Open Notepad and save a document", "action"],
+    ["Take a screenshot and tell me what is visible", "action"],
+    ["Give me a screenshot of the Chrome page.", "action"],
+    ["Show me a screenshot of the current window.", "action"],
+    ["Write code to capture a screenshot", "none"],
+    ["Generate a futuristic sports car image.", "action"],
+    ["Find me an image of a Lamborghini.", "action"],
+    ["Show me a picture of a mountain.", "action"],
+    ["Create a project and explain its structure", "action"],
+    ["Hi", "none"]
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(classifyRequestIntent(text), expected, text);
+  }
+});
+
+test("computer use input needs an action request and observation survives inspect", () => {
+  const action = "Open Chrome and search for frogs";
+  assert.equal(classifyRequestIntent(action), "action");
+  for (const tool of ["mouse_click", "keyboard_type", "keyboard_hotkey", "close_window", "clipboard_write", "launch_application"]) {
+    assert.equal(toolAllowedForRequest(tool, action), true, tool);
+  }
+  const inspect = "What files are in my workspace?";
+  assert.equal(classifyRequestIntent(inspect), "inspect");
+  for (const tool of ["capture_screen", "list_open_windows", "inspect_accessibility_tree", "get_active_window"]) {
+    assert.equal(toolAllowedForRequest(tool, inspect), true, tool);
+  }
+  for (const tool of ["mouse_click", "keyboard_type", "clipboard_write", "close_window"]) {
+    assert.equal(toolAllowedForRequest(tool, inspect), false, tool);
+  }
+  assert.equal(toolAllowedForRequest("capture_screen", "hii"), false);
+  assert.equal(toolAllowedForRequest("keyboard_type", "hii"), false);
+});

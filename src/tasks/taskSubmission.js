@@ -12,9 +12,11 @@
 
 export const MAX_TASK_PROMPT_CHARS = 2_000_000;
 
-// Native tools require a device executor.
-export function durableChatRun({ prompt, images = [], nativeTools = false } = {}) {
-  if (nativeTools) return false;
+// Native tools on the client fast path stay off the durable worker. A
+// durable desktop run (`desktopTools: true`) is different: the worker records
+// the pending operation and waits for this client's executor to run it.
+export function durableChatRun({ prompt, images = [], nativeTools = false, desktopTools = false } = {}) {
+  if (!desktopTools && nativeTools) return false;
   const text = String(prompt || "").trim();
   if (!text && images.length === 0) return false;
   return text.length <= MAX_TASK_PROMPT_CHARS;
@@ -57,6 +59,7 @@ export function taskRunRequest({
   images = [],
   combo = false,
   pluginTools = false,
+  desktopTools = false,
   retryUserMessageId = ""
 } = {}) {
   const saved = String(conversationId || "");
@@ -76,6 +79,7 @@ export function taskRunRequest({
     workspacePath: String(workspacePath || ""),
     combo: combo === true,
     pluginTools: pluginTools === true,
+    desktopTools: desktopTools === true,
     ...(attached.length > 0 ? { images: attached } : {})
   };
 }

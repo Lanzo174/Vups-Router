@@ -34,6 +34,25 @@ test("each documented command is recognised and carries a real action", () => {
   );
 });
 
+test("installed skills appear in the slash menu and classify as skill invocations", () => {
+  const skills = [
+    { id: "react-dev", name: "React Dev", description: "Build React apps safely" },
+    { id: "PDF Tools!", name: "PDF Tools", description: "Work with PDFs" }
+  ];
+  const items = slashMenuItems(skills);
+  const react = items.find(item => item.name === "/react-dev");
+  assert.ok(react, "skill listed by slug");
+  assert.equal(react.description, "Build React apps safely");
+  assert.equal(react.action, "skill:react-dev");
+  // Slug collision with a built-in command loses to the built-in.
+  const entry = classifySlash("/react-dev build a dashboard", skills);
+  assert.equal(entry.kind, "skill");
+  assert.equal(entry.skillId, "react-dev");
+  assert.equal(entry.args, "build a dashboard");
+  assert.equal(classifySlash("/github", skills).kind, "command");
+  assert.equal(classifySlash("/unknown-thing", skills).kind, "literal");
+});
+
 test("arguments after a command are handed to the action", () => {
   const entry = classifySlash("/repo CrazyVillainFF/Vups-Router");
   assert.equal(entry.kind, "command");
@@ -96,11 +115,12 @@ test("/help states each command and that anything else is sent verbatim", () => 
    works even when no model is chosen. */
 test("the composer is given the command list and consults it before sending", () => {
   const chat = readFileSync(path.join(srcDir, "ChatPage.jsx"), "utf8");
-  assert.match(chat, /commands=\{COMPOSER_COMMANDS\}/, "PromptBar is handed the slash menu");
-  assert.match(chat, /const COMPOSER_COMMANDS = slashMenuItems\(\);/);
+  assert.match(chat, /commands=\{skillCommands\}/, "PromptBar is handed the slash menu");
+  assert.match(chat, /const skillCommands = useMemo\(\(\) => slashMenuItems\(installedSkills\)/, "the menu merges built-in commands with installed skills");
+  assert.match(chat, /sources=\{pluginSources\}/, "PromptBar is handed real plugin sources for the @ menu");
 
   const gate = chat.slice(chat.indexOf("async function beforeComposerSend"), chat.indexOf("const images = (Array.isArray"));
-  assert.ok(gate.includes("classifySlash(text)"), "the send path classifies the draft");
+  assert.ok(gate.includes("classifySlash(text, installedSkills)"), "the send path classifies the draft against installed skills");
   assert.ok(gate.includes('entry.kind === "command"'), "a command runs its action instead of sending");
   assert.ok(gate.includes('entry.reason === "empty"'), "a lone slash is refused with a message");
   assert.ok(

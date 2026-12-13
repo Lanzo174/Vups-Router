@@ -32,14 +32,14 @@ test("AgentActivity uses ThoughtLine as the single thinking indicator and timer"
   assert.match(agent, /import ThoughtLine from "\.\/reactbits\/ThoughtLine\.jsx";/);
   assert.match(agent, /<ThoughtLine/);
   assert.match(agent, /working=\{active\}/);
-  assert.match(agent, /label=\{stateLabel\}/);
+  assert.match(agent, /label="Thinking…"/);
   assert.match(agent, /doneLabel=\{doneLabel\}/);
   assert.match(agent, /elapsed=\{elapsedSeconds\}/);
   assert.match(agent, /showTimer/);
   assert.match(agent, /glyph="sparkle"/);
-  assert.match(agent, /color=\{active \? "var\(--accent\)" : "var\(--text\)"\}/);
-  assert.doesNotMatch(agent, /color="currentColor"/);
-  assert.match(agent, /collapsible=\{false\}/);
+  assert.match(agent, /color="#FFFFFF"/);
+  assert.match(agent, /glyphColor="#FFFFFF"/);
+  assert.doesNotMatch(agent, /LoadingState/);
   assert.match(agent, /measuredSeconds\(/);
   assert.doesNotMatch(agent, /vr-activity__elapsed/);
   assert.doesNotMatch(agent, /chain of thought|hidden reasoning|reasoning steps/i);
@@ -49,9 +49,11 @@ test("the assistant message keeps the real event timeline beside the thinking li
   const agent = read("src/components/AgentActivity.jsx");
   const page = read("src/ChatPage.jsx");
   assert.match(agent, /mergeActivityFiles\(events, files\)/);
-  assert.match(agent, /className="vr-activity__list"/);
-  assert.match(agent, /aria-expanded=\{open\}/);
-  assert.match(agent, /aria-controls=\{panelId\}/);
+  // The timeline lives inside ThoughtLine steps now — no separate list rows,
+  // no second header button, no duplicate status region.
+  assert.match(agent, /steps=\{stepTexts\}/);
+  assert.doesNotMatch(agent, /vr-activity__list/);
+  assert.doesNotMatch(agent, /vr-activity__head/);
   assert.match(page, /<AgentActivity/);
   assert.match(page, /events=\{message\.activity \|\| \[\]\}/);
   assert.match(page, /startedAt=\{message\.startedAt\}/);
@@ -70,23 +72,22 @@ test("the shimmer gradient keeps the working label visible", () => {
 
 test("the live timeline opens while the turn runs and folds after it settles", () => {
   const agent = read("src/components/AgentActivity.jsx");
-  assert.match(agent, /const \[open, setOpen\] = useState\(active\)/);
-  assert.match(agent, /const \[userToggled, setUserToggled\] = useState\(false\)/);
-  assert.match(agent, /const ranLiveRef = useRef\(active\)/);
-  assert.match(agent, /ranLiveRef\.current = true;\s*setOpen\(true\)/);
-  assert.match(
-    agent,
-    /shouldAutoCollapseActivity\(\{\s*active,\s*status,\s*userToggled,\s*ranLive: ranLiveRef\.current\s*\}\)/
-  );
-  assert.match(agent, /setTimeout\(\(\) => setOpen\(false\), ACTIVITY_COLLAPSE_HOLD_MS\)/);
-  assert.match(agent, /return \(\) => clearTimeout\(timer\)/);
+  // ThoughtLine owns the fold now: it opens while working and collapses on
+  // settle through its own collapseOnSettle behavior — no local open state,
+  // no collapse timer, no second toggle in AgentActivity.
+  assert.match(agent, /collapsible\s*\n/);
+  assert.match(agent, /collapseOnSettle/);
+  assert.doesNotMatch(agent, /shouldAutoCollapseActivity|ACTIVITY_COLLAPSE_HOLD_MS|setOpen\(false\)/);
   assert.doesNotMatch(agent, /pinned/);
 });
 
 test("thinking labels come from the real stream phase", () => {
-  const progress = read("src/chat/progress.js");
+  const activity = read("src/chat/activity.js");
   const agent = read("src/components/AgentActivity.jsx");
-  assert.match(progress, /label: current\?\.label \|\| PROGRESS_FALLBACK_LABEL/);
-  assert.match(agent, /const progress = useMemo\(/);
-  assert.match(agent, /progress\?\.label/);
+  // Working label is the fixed "Thinking…"; trace steps are the user-facing
+  // milestones mapped from real events by userProgressLabel.
+  assert.match(activity, /export function userProgressLabel/);
+  assert.match(agent, /label="Thinking…"/);
+  assert.match(agent, /userProgressLabel\(event\)/);
+  assert.match(agent, /steps=\{stepTexts\}/);
 });
