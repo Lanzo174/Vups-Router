@@ -15,7 +15,7 @@ import {
   grantDesktopTask,
   isWorkspaceMutatingTool
 } from "../native/desktopTools.js";
-import { CoreBrainError, runCoreBrain } from "../../.ref-backend/src/agent/coreBrain.js";
+import { CoreBrainError, runCoreBrain } from "../chat/coreBrain.js";
 
 const KNOWN_APP_NAMES = [
   "Chrome", "Notepad", "Calculator", "ChatGPT", "File Explorer", "Explorer",

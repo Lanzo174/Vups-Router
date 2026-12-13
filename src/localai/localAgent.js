@@ -10,7 +10,7 @@
  */
 
 import { desktopToolLabel } from "../native/desktopTools.js";
-import { CoreBrainError, runCoreBrain } from "../../.ref-backend/src/agent/coreBrain.js";
+import { CoreBrainError, runCoreBrain } from "../chat/coreBrain.js";
 import {
   requestAllowsTools,
   toolAllowedForRequest,
